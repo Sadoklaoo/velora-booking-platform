@@ -1,0 +1,191 @@
+# Velora — Real-time Booking Platform
+
+A full-stack event booking platform with **live seat availability** and
+**concurrency-safe reservations** — when two people click the same seat at the
+same moment, exactly one booking succeeds and the other gets a clean `409`.
+
+Built as a portfolio project: Node.js/TypeScript API, Angular web app
+(dark premium UI — Fraunces + Inter, champagne-gold accent, live seat map
+with multi-seat selection and order summary), Flutter mobile client
+skeleton, PostgreSQL, Socket.io, Docker, CI.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Clients
+        WEB[Angular 19 web app<br/>standalone components + signals]
+        FLU[Flutter app<br/>browse + login skeleton]
+    end
+    subgraph Server
+        API[Node.js + TypeScript<br/>Express REST API]
+        WS[Socket.io<br/>per-slot rooms]
+    end
+    DB[(PostgreSQL 16<br/>users · venues · events<br/>slots · seats · reservations)]
+    PAY[Payment provider<br/>simulated / Stripe-ready stub]
+
+    WEB -- "REST + JWT" --> API
+    FLU -- "REST + JWT" --> API
+    WEB -- "join-slot / seat:updated" --> WS
+    API --- WS
+    API -- "SQL transactions" --> DB
+    API --> PAY
+```
+
+**Why Express (not Fastify)?** Mainstream, minimal, and the ecosystem default
+for Node/TypeScript APIs — the interesting engineering here is the booking
+transaction and real-time layer, not framework throughput. The codebase keeps
+routes, auth, payments and DB access in separate modules so swapping the HTTP
+layer would be a contained change.
+
+### The headline feature: no double-booking, ever
+
+Booking a seat is a single atomic claim inside a transaction:
+
+```sql
+BEGIN;
+UPDATE seats SET status = 'booked'
+ WHERE id = $1 AND status = 'available'   -- only one racer can flip this row
+RETURNING *;
+-- 0 rows  -> ROLLBACK, respond 409 Seat already booked
+INSERT INTO reservations (user_id, seat_id, payment_status) VALUES (...);
+COMMIT;
+```
+
+Plus a partial unique index as a second line of defence:
+`UNIQUE (seat_id) WHERE status = 'confirmed'` on reservations.
+A test fires **10 parallel bookings at the same seat** and asserts
+exactly one `201` and nine `409`s (see `backend/tests/api.test.ts`).
+On success the server broadcasts `seat:updated` to everyone viewing that
+slot's seat map, so other screens grey the seat out instantly.
+
+## Tech stack
+
+| Layer | Tech |
+|---|---|
+| API | Node.js, TypeScript, Express, Zod validation, JWT + bcrypt |
+| Real-time | Socket.io (rooms per time slot) |
+| Database | PostgreSQL 16, hand-written SQL, transactions |
+| Web | Angular 19, standalone components, signals, HttpClient |
+| Mobile | Flutter (skeleton: events + login) |
+| Docs | OpenAPI 3 + Swagger UI at `/api/docs` |
+| Tests | Vitest + Supertest against in-memory PostgreSQL (pg-mem) |
+| DevOps | Docker, Docker Compose, GitHub Actions CI |
+
+## Features
+
+- Register / login (JWT, hashed passwords), role-based admin
+- Browse venues & events, event detail with time slots and live seat counts
+- Interactive seat map with **real-time updates** over WebSockets
+- Book / cancel seats; cancellation frees the seat and broadcasts it
+- My bookings page
+- Admin: create venue + event + slot with generated seat map (rows × seats)
+- Simulated checkout with a Stripe-ready payment abstraction (no real keys)
+- Health endpoint, central error handling, input validation everywhere
+
+## Run it
+
+### Option A — Docker Compose (recommended, real PostgreSQL)
+
+```bash
+docker compose up --build
+# Web:  http://localhost:4200
+# API:  http://localhost:3000   Docs: http://localhost:3000/api/docs
+```
+
+Demo data is seeded automatically (`SEED_ON_START=true`).
+
+### Option B — Local dev, no Docker
+
+```bash
+# Terminal 1 — API on in-memory PostgreSQL (data resets on restart)
+cd backend && npm install && npm run demo        # http://localhost:3000
+
+# Terminal 2 — Angular dev server
+cd frontend && npm install && npm start          # http://localhost:4200
+```
+
+For local dev against a real PostgreSQL instead: copy `.env.example` to
+`backend/.env`, set `DATABASE_URL`, then `npm run seed && npm run dev`.
+
+### Demo credentials (seed data, fictional)
+
+| Role | Email | Password |
+|---|---|---|
+| Admin | `admin@example.com` | `Admin123!` |
+| User | `demo@example.com` | `Demo123!` |
+
+## Tests
+
+```bash
+cd backend && npm test        # 12 tests: auth, admin, catalogue,
+                              # 10-way same-seat race, cancel/rebook,
+                              # WebSocket broadcast, simulated payments
+cd frontend && npx ng build   # production build
+```
+
+Tests run the real schema and SQL against in-memory PostgreSQL (pg-mem),
+so CI needs no Docker; production runs the identical code on PostgreSQL 16.
+
+## API overview
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| GET | `/health` | – | Health check |
+| POST | `/api/auth/register` · `/api/auth/login` | – | Get JWT |
+| GET | `/api/auth/me` | user | Current user |
+| GET / POST | `/api/venues` | – / admin | List / create venue |
+| GET / POST | `/api/events` | – / admin | List / create event |
+| GET | `/api/events/:id` | – | Event + slots with seat counts |
+| POST | `/api/events/:id/slots` | admin | Create slot + seat map |
+| GET | `/api/slots/:id/seats` | – | Seat map |
+| POST | `/api/reservations` | user | Book a seat (409 if taken) |
+| GET | `/api/reservations/me` | user | My bookings |
+| DELETE | `/api/reservations/:id` | user | Cancel, seat freed + broadcast |
+| POST | `/api/payments/intent` | user | Simulated payment intent |
+
+WebSocket: emit `join-slot` with a slot id, listen for `seat:updated`.
+Full spec: `GET /api/openapi.json` / Swagger UI at `/api/docs`.
+
+## Screenshots
+
+**Events list** — hero, live availability bars, venue/date/price cards:
+
+![Events list](docs/screenshots/events.png)
+
+**Live seat map** — stage, legend, multi-seat selection and order summary;
+booked seats update in real time for everyone viewing the slot via Socket.io:
+
+![Live seat map](docs/screenshots/seat-map.png)
+
+**Log in** — centred auth card with one-click demo accounts:
+
+![Log in](docs/screenshots/login.png)
+
+**API docs** — OpenAPI 3 spec served as Swagger UI at `/api/docs`:
+
+![Swagger UI](docs/screenshots/swagger.png)
+
+## CV bullet points
+
+- Built a real-time event booking platform (Node.js/TypeScript, Angular, PostgreSQL, Socket.io) with live seat maps that update across clients via WebSocket rooms, JWT auth with role-based admin, and an OpenAPI-documented REST API.
+- Designed concurrency-safe seat reservations using atomic SQL updates inside transactions plus a partial unique index, guaranteeing no double-booking under parallel load — proven by an automated test racing 10 simultaneous bookings on one seat (1 succeeds, 9 rejected).
+- Shipped with Docker Compose (API + PostgreSQL + Angular/Nginx), GitHub Actions CI (typecheck, tests, production builds), seed data, and a Stripe-ready simulated payment layer.
+
+## Roadmap
+
+- [ ] Stripe test-mode checkout + webhook confirmation
+- [ ] Seat holds with TTL (reserve for 5 minutes while paying)
+- [ ] Flutter seat map with live updates; publish web demo
+- [ ] Refresh tokens, rate limiting, pagination/search for events
+- [ ] Deploy: API + Postgres on a PaaS, Angular on static hosting
+
+## Project layout
+
+```
+backend/    Express + TypeScript API, tests, seed, demo server
+frontend/   Angular 19 app (standalone components, signals)
+flutter/    Flutter client skeleton (events + login)
+docs/       README screenshots of the running app
+docker-compose.yml · .github/workflows/ci.yml · .env.example
+```

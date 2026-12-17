@@ -1,0 +1,30 @@
+export const openApiSpec = {
+  openapi: '3.0.3',
+  info: { title: 'Real-time Booking Platform API', version: '1.0.0',
+    description: 'Venues, events, seat reservations with concurrency-safe booking and live WebSocket seat updates.' },
+  servers: [{ url: '/' }],
+  components: { securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } } },
+  paths: {
+    '/health': { get: { summary: 'Health check', responses: { '200': { description: 'OK' } } } },
+    '/api/auth/register': { post: { summary: 'Register', responses: { '201': { description: 'Token + user' }, '409': { description: 'Email taken' } } } },
+    '/api/auth/login': { post: { summary: 'Login', responses: { '200': { description: 'Token + user' }, '401': { description: 'Bad credentials' } } } },
+    '/api/auth/me': { get: { summary: 'Current user', security: [{ bearerAuth: [] }], responses: { '200': { description: 'User' } } } },
+    '/api/venues': {
+      get: { summary: 'List venues', responses: { '200': { description: 'Venues' } } },
+      post: { summary: 'Create venue (admin)', security: [{ bearerAuth: [] }], responses: { '201': { description: 'Venue' } } },
+    },
+    '/api/events': {
+      get: { summary: 'List events', responses: { '200': { description: 'Events with venue' } } },
+      post: { summary: 'Create event (admin)', security: [{ bearerAuth: [] }], responses: { '201': { description: 'Event' } } },
+    },
+    '/api/events/{id}': { get: { summary: 'Event detail with slots', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { '200': { description: 'Event' }, '404': { description: 'Not found' } } } },
+    '/api/events/{id}/slots': { post: { summary: 'Create slot + seats (admin)', security: [{ bearerAuth: [] }], parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { '201': { description: 'Slot with seat count' } } } },
+    '/api/slots/{id}/seats': { get: { summary: 'Seat map for a slot', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { '200': { description: 'Seats' } } } },
+    '/api/reservations': { post: { summary: 'Book a seat (concurrency-safe)', security: [{ bearerAuth: [] }],
+      description: 'Atomic UPDATE ... WHERE status=available inside a transaction + partial unique index. Loser of a race gets 409.',
+      responses: { '201': { description: 'Reservation' }, '409': { description: 'Seat already booked' } } } },
+    '/api/reservations/me': { get: { summary: 'My bookings', security: [{ bearerAuth: [] }], responses: { '200': { description: 'Bookings' } } } },
+    '/api/reservations/{id}': { delete: { summary: 'Cancel my booking', security: [{ bearerAuth: [] }], parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { '200': { description: 'Cancelled, seat freed' } } } },
+    '/api/payments/intent': { post: { summary: 'Create (simulated) payment intent', security: [{ bearerAuth: [] }], responses: { '201': { description: 'Payment intent' } } } },
+  },
+};
