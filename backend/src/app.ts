@@ -45,6 +45,21 @@ export interface AppOptions {
   rateLimit?: RateLimitOptions;
   /** Seat-hold TTL / sweep interval — tests inject a short TTL here. */
   holds?: SeatHoldConfigOverrides;
+  /** CORS origin(s) — tests inject an allowlist; default from CORS_ORIGIN. */
+  corsOrigin?: string | string[];
+}
+
+/**
+ * CORS allowlist from CORS_ORIGIN (comma-separated). Unset/empty/'*' keeps
+ * the permissive local-dev default; production sets the exact frontend
+ * origin(s), e.g. CORS_ORIGIN=https://velora-demo-iota.vercel.app
+ */
+export function resolveCorsOrigins(
+  raw: string | undefined = process.env.CORS_ORIGIN,
+): string | string[] {
+  const list = (raw ?? '').split(',').map((o) => o.trim()).filter(Boolean);
+  if (!list.length || list.includes('*')) return '*';
+  return list;
 }
 
 /** Scope for lazy hold expiry; omit for a full sweep of every expired hold. */
@@ -113,9 +128,10 @@ export function createApp(
     ? limiter(rl.authMax ?? positiveInt(process.env.AUTH_RATE_LIMIT_MAX, 20))
     : (_req: Request, _res: Response, next: NextFunction) => next();
   const server = createServer(app);
-  const io = new SocketServer(server, { cors: { origin: '*' } });
+  const corsOrigin = options.corsOrigin ?? resolveCorsOrigins();
+  const io = new SocketServer(server, { cors: { origin: corsOrigin } });
 
-  app.use(cors());
+  app.use(cors({ origin: corsOrigin }));
   // Stripe webhook needs the RAW body for signature verification, so it is
   // registered with express.raw BEFORE the JSON parser (which would
   // otherwise consume/re-serialize the payload and break the signature).

@@ -309,6 +309,7 @@ main { flex: 1; width: 100%; }
   font-size: 0.92rem; line-height: 1.55; margin-bottom: 1.4rem;
 }
 .alert-error { background: var(--danger-soft); border: 1px solid rgba(224, 122, 106, 0.35); color: #f0b8ad; }
+.alert-info { background: var(--accent-soft); border: 1px solid rgba(201, 164, 92, 0.35); color: var(--accent-bright); }
 .alert-success { background: rgba(127, 176, 105, 0.12); border: 1px solid rgba(127, 176, 105, 0.35); color: #bcd8ae; }
 
 /* ---------- Event detail / seat map ---------- */

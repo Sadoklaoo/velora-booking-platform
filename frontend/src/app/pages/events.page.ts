@@ -3,6 +3,7 @@ import { Component, OnDestroy, OnInit, computed, inject, signal } from '@angular
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiService, type EventItem, type EventQuery, type Pagination } from '../services/api.service';
+import { environment } from '../../environments/environment';
 import { dayOfMonth, errMsg, formatPrice, monthShort, timeShort, weekdayShort } from './shared';
 
 interface EventCard extends EventItem {
@@ -59,6 +60,13 @@ interface EventCard extends EventItem {
         <div class="alert alert-error">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><path d="M12 8v5M12 16.5v.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
           <span>{{ error() }}</span>
+        </div>
+      }
+
+      @if (waking()) {
+        <div class="alert alert-info" role="status">
+          <span>Waking up the server… the free-tier API sleeps when idle,
+          so the first load can take up to a minute. Hang tight.</span>
         </div>
       }
 
@@ -145,6 +153,9 @@ export class EventsPage implements OnInit, OnDestroy {
   cities = signal<string[]>([]);
   error = signal('');
   loading = signal(true);
+  /** True when a load runs long — Render free tier cold start (~1 min). */
+  waking = signal(false);
+  private wakeTimer: ReturnType<typeof setTimeout> | null = null;
 
   query = '';
   city = '';
@@ -180,6 +191,7 @@ export class EventsPage implements OnInit, OnDestroy {
 
   ngOnDestroy() {
     if (this.debounce) clearTimeout(this.debounce);
+    if (this.wakeTimer) clearTimeout(this.wakeTimer);
   }
 
   onSearch() {
@@ -214,6 +226,14 @@ export class EventsPage implements OnInit, OnDestroy {
     const seq = ++this.requestSeq;
     this.loading.set(true);
     this.error.set('');
+    // Cold-start hint: only against the deployed API, never demo/local.
+    if (this.wakeTimer) clearTimeout(this.wakeTimer);
+    this.waking.set(false);
+    if (!environment.demo && !environment.apiBase.includes('localhost')) {
+      this.wakeTimer = setTimeout(() => {
+        if (seq === this.requestSeq && this.loading()) this.waking.set(true);
+      }, 4000);
+    }
     this.syncUrl();
     try {
       const { events, pagination } = await this.api.events({
@@ -240,10 +260,14 @@ export class EventsPage implements OnInit, OnDestroy {
       this.events.set(cards);
     } catch (e) {
       if (seq !== this.requestSeq) return;
-      this.error.set(`Could not load events (${errMsg(e)}). Is the API running on :3000?`);
+      this.error.set(`Could not load events (${errMsg(e)}). The API may still be waking up — try again in a moment.`);
       this.events.set([]);
     } finally {
-      if (seq === this.requestSeq) this.loading.set(false);
+      if (seq === this.requestSeq) {
+        this.loading.set(false);
+        this.waking.set(false);
+        if (this.wakeTimer) clearTimeout(this.wakeTimer);
+      }
     }
   }
 }

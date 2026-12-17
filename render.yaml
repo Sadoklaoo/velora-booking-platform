@@ -1,0 +1,40 @@
+# Render Blueprint — Velora API (free tier) + Neon Postgres (external).
+# Deploy: Render dashboard -> New -> Blueprint -> pick this repo.
+# You will be prompted for DATABASE_URL: paste the Neon POOLED connection
+# string there (never commit it). See DEPLOY.md for the full walkthrough.
+services:
+  - type: web
+    name: velora-api
+    runtime: docker
+    region: frankfurt
+    plan: free
+    branch: main
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      # Neon pooled connection string (contains sslmode=require).
+      # sync: false = Render prompts for it in the dashboard; not in Git.
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: NODE_ENV
+        value: production
+      # Idempotent: seeds demo users/events only when the DB is empty.
+      - key: SEED_ON_START
+        value: "true"
+      # Render sits behind one proxy hop; rate limiting keys on real IP.
+      - key: TRUST_PROXY
+        value: "1"
+      - key: PAYMENT_PROVIDER
+        value: simulated
+      - key: APP_BASE_URL
+        value: https://velora-demo-iota.vercel.app
+      # Only the deployed frontend may call the API from a browser.
+      # Comma-separate to add origins (e.g. a custom domain).
+      - key: CORS_ORIGIN
+        value: https://velora-demo-iota.vercel.app
+      - key: PG_POOL_MAX
+        value: "10"

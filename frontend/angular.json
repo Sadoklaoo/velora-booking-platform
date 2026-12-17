@@ -25,7 +25,13 @@
           },
           "configurations": {
             "production": {
-              "optimization": true
+              "optimization": true,
+              "fileReplacements": [
+                {
+                  "replace": "src/environments/environment.ts",
+                  "with": "src/environments/environment.prod.ts"
+                }
+              ]
             },
             "demo": {
               "optimization": true,
@@ -36,6 +42,13 @@
                   "with": "src/environments/environment.demo.ts"
                 }
               ]
+            },
+            "local": {
+              "optimization": true
+            },
+            "development": {
+              "optimization": false,
+              "sourceMap": true
             }
           },
           "defaultConfiguration": "production"
@@ -44,7 +57,16 @@
           "builder": "@angular-devkit/build-angular:dev-server",
           "options": {
             "buildTarget": "booking-platform-web:build"
-          }
+          },
+          "configurations": {
+            "production": {
+              "buildTarget": "booking-platform-web:build:production"
+            },
+            "development": {
+              "buildTarget": "booking-platform-web:build:development"
+            }
+          },
+          "defaultConfiguration": "development"
         }
       }
     }

@@ -6,7 +6,9 @@
     "start": "ng serve --port 4200",
     "build": "ng build",
     "typecheck": "tsc --noEmit -p tsconfig.app.json",
-    "build:demo": "ng build --configuration demo"
+    "build:demo": "ng build --configuration demo",
+    "build:prod": "ng build --configuration production",
+    "build:local": "ng build --configuration local"
   },
   "dependencies": {
     "@angular/common": "^19.0.0",

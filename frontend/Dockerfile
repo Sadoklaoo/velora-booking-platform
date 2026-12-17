@@ -3,7 +3,7 @@ WORKDIR /app
 COPY package*.json angular.json tsconfig*.json ./
 RUN npm ci --no-audit --no-fund
 COPY src ./src
-RUN npx ng build
+RUN npx ng build --configuration local
 
 FROM nginx:alpine
 COPY nginx.conf /etc/nginx/conf.d/default.conf

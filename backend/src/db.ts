@@ -14,7 +14,16 @@ export interface DbPool {
 
 export function createPool(connectionString = process.env.DATABASE_URL): DbPool {
   if (!connectionString) throw new Error('DATABASE_URL is not set (see .env.example)');
-  return new Pool({ connectionString }) as unknown as DbPool;
+  // Neon (production): use the POOLED connection string — it carries
+  // sslmode=require, which node-postgres honours from the string itself,
+  // so no explicit ssl config is needed here. Small pool: the API is a
+  // single free-tier instance and Neon free compute is modest; idle
+  // clients close quickly so Neon can scale to zero when traffic stops.
+  const max = Math.min(50, Math.max(1, Number(process.env.PG_POOL_MAX) || 10));
+  return new Pool({
+    connectionString, max, idleTimeoutMillis: 10_000,
+    connectionTimeoutMillis: 15_000,
+  }) as unknown as DbPool;
 }
 
 export const SCHEMA_SQL = `

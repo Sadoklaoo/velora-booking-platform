@@ -10,4 +10,5 @@
  */
 export const environment = {
   demo: false,
+  apiBase: 'http://localhost:3000',
 };

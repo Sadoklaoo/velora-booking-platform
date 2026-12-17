@@ -5,8 +5,9 @@ import { io, type Socket } from 'socket.io-client';
 import { firstValueFrom } from 'rxjs';
 import { environment } from '../../environments/environment';
 
-/** API base — point this at the deployed backend in production. */
-export const API_BASE = 'http://localhost:3000';
+/** API base from the build environment: localhost in dev/Docker, the
+ *  Render API in the production build (environment.prod.ts). */
+export const API_BASE = environment.apiBase;
 
 export interface User { id: string; email: string; name: string; role: 'user' | 'admin' }
 export interface EventItem {
