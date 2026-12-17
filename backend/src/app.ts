@@ -7,18 +7,37 @@ import { z } from 'zod';
 import { hashPassword, requireAdmin, requireAuth, signToken, verifyPassword } from './auth';
 import type { DbPool } from './db';
 import { openApiSpec } from './openapi';
-import { createPaymentIntent } from './payments';
+import {
+  createCheckoutSession, createPaymentIntent, resolvePaymentConfig, verifyStripeWebhook,
+  type PaymentConfig, type PaymentConfigOverrides,
+} from './payments';
 
 const uuid = z.string().uuid();
 const asyncH = (fn: (req: Request, res: Response) => Promise<unknown>) =>
   (req: Request, res: Response, next: NextFunction) => fn(req, res).catch(next);
 
-export function createApp(db: DbPool): { app: express.Express; server: HttpServer; io: SocketServer } {
+export interface AppOptions {
+  /** Payment config overrides — tests inject a fake Stripe client here. */
+  payments?: PaymentConfigOverrides;
+}
+
+export function createApp(
+  db: DbPool,
+  options: AppOptions = {},
+): { app: express.Express; server: HttpServer; io: SocketServer } {
+  // Throws at startup if PAYMENT_PROVIDER=stripe but the key is missing/live.
+  const payments: PaymentConfig = resolvePaymentConfig(process.env, options.payments);
   const app = express();
   const server = createServer(app);
   const io = new SocketServer(server, { cors: { origin: '*' } });
 
   app.use(cors());
+  // Stripe webhook needs the RAW body for signature verification, so it is
+  // registered with express.raw BEFORE the JSON parser (which would
+  // otherwise consume/re-serialize the payload and break the signature).
+  app.post('/api/payments/stripe/webhook',
+    express.raw({ type: 'application/json' }),
+    asyncH(async (req, res) => handleStripeWebhook(req, res)));
   app.use(express.json());
   app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec as any));
   app.get('/api/openapi.json', (_req, res) => res.json(openApiSpec));
@@ -29,6 +48,112 @@ export function createApp(db: DbPool): { app: express.Express; server: HttpServe
     socket.on('leave-slot', (slotId: string) => { if (typeof slotId === 'string') socket.leave(`slot:${slotId}`); });
   });
   const emitSeat = (slotId: string, seat: unknown) => io.to(`slot:${slotId}`).emit('seat:updated', seat);
+
+  // ---- Stripe webhook: the ONLY place a pending_payment hold is resolved --
+  // Idempotent by construction: every transition is
+  // UPDATE ... WHERE status = 'pending_payment', so duplicate deliveries
+  // (Stripe retries) find nothing to change and still return 200.
+  async function handleStripeWebhook(req: Request, res: Response) {
+    if (payments.provider !== 'stripe' || !payments.stripeWebhookSecret) {
+      return res.status(500).json({ error: 'Stripe webhook is not configured (set PAYMENT_PROVIDER=stripe and STRIPE_WEBHOOK_SECRET)' });
+    }
+    const signature = req.headers['stripe-signature'];
+    if (typeof signature !== 'string' || !Buffer.isBuffer(req.body)) {
+      return res.status(400).json({ error: 'Missing Stripe signature' });
+    }
+    let event;
+    try {
+      event = verifyStripeWebhook(payments, req.body, signature);
+    } catch {
+      return res.status(400).json({ error: 'Invalid Stripe webhook signature' });
+    }
+
+    const object = event.data?.object ?? {};
+    const reservationId: string | undefined =
+      typeof object.metadata?.reservation_id === 'string' ? object.metadata.reservation_id : undefined;
+
+    // Resolve which reservation this event refers to (metadata first, then
+    // the stored Checkout Session / PaymentIntent ids as fallbacks).
+    const findReservation = async (client: { query: DbPool['query'] }) => {
+      if (reservationId && uuid.safeParse(reservationId).success) {
+        const byId = await client.query('SELECT * FROM reservations WHERE id = $1', [reservationId]);
+        if (byId.rows.length) return byId.rows[0];
+      }
+      if (event.type.startsWith('checkout.session.') && typeof object.id === 'string') {
+        const bySession = await client.query(
+          'SELECT * FROM reservations WHERE stripe_checkout_session_id = $1', [object.id]);
+        if (bySession.rows.length) return bySession.rows[0];
+      }
+      if (event.type.startsWith('payment_intent.') && typeof object.id === 'string') {
+        const byIntent = await client.query(
+          'SELECT * FROM reservations WHERE stripe_payment_intent_id = $1', [object.id]);
+        if (byIntent.rows.length) return byIntent.rows[0];
+      }
+      return null;
+    };
+
+    const confirm = async () => {
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        const found = await findReservation(client);
+        if (!found) { await client.query('ROLLBACK'); return; }
+        const paymentIntentId = typeof object.payment_intent === 'string' ? object.payment_intent : null;
+        const updated = await client.query(
+          `UPDATE reservations
+             SET status = 'confirmed', payment_status = 'paid',
+                 stripe_payment_intent_id = COALESCE($2, stripe_payment_intent_id)
+           WHERE id = $1 AND status = 'pending_payment' RETURNING *`,
+          [found.id, paymentIntentId]);
+        if (!updated.rows.length) { await client.query('ROLLBACK'); return; } // duplicate webhook
+        const seat = (await client.query(
+          'SELECT id, slot_id, label, status FROM seats WHERE id = $1',
+          [updated.rows[0].seat_id])).rows[0];
+        await client.query('COMMIT');
+        if (seat) emitSeat(seat.slot_id, seat); // seat stays booked
+      } catch (e) { await client.query('ROLLBACK').catch(() => undefined); throw e; }
+      finally { client.release(); }
+    };
+
+    const release = async (paymentStatus: 'expired' | 'failed') => {
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        const found = await findReservation(client);
+        if (!found) { await client.query('ROLLBACK'); return; }
+        const updated = await client.query(
+          `UPDATE reservations SET status = 'cancelled', payment_status = $2
+           WHERE id = $1 AND status = 'pending_payment' RETURNING *`,
+          [found.id, paymentStatus]);
+        if (!updated.rows.length) { await client.query('ROLLBACK'); return; } // duplicate webhook
+        const seat = (await client.query(
+          `UPDATE seats SET status = 'available' WHERE id = $1 AND status = 'booked'
+           RETURNING id, slot_id, label, status`,
+          [updated.rows[0].seat_id])).rows[0];
+        await client.query('COMMIT');
+        if (seat) emitSeat(seat.slot_id, seat);
+      } catch (e) { await client.query('ROLLBACK').catch(() => undefined); throw e; }
+      finally { client.release(); }
+    };
+
+    switch (event.type) {
+      case 'checkout.session.completed':
+        // Only a paid session confirms. Async payment methods can complete a
+        // session unpaid first; those confirm via async_payment_succeeded in
+        // a fuller integration — here we simply do not confirm yet.
+        if (object.payment_status === 'paid') await confirm();
+        break;
+      case 'checkout.session.expired':
+        await release('expired');
+        break;
+      case 'payment_intent.payment_failed':
+        await release('failed');
+        break;
+      default:
+        break; // unknown/irrelevant events are acknowledged, not errors
+    }
+    return res.json({ received: true });
+  }
 
   app.get('/health', asyncH(async (_req, res) => {
     await db.query('SELECT 1');
@@ -140,11 +265,14 @@ export function createApp(db: DbPool): { app: express.Express; server: HttpServe
   app.post('/api/reservations', requireAuth, asyncH(async (req, res) => {
     const { seatId } = z.object({ seatId: uuid }).parse(req.body);
     const client = await db.connect();
+    let seat: any; let reservation: any; let priceCents = 0; let eventTitle = '';
     try {
       await client.query('BEGIN');
       // Atomic claim: only one concurrent transaction can flip available -> booked.
       // The row lock + status predicate make double-booking impossible; the
       // partial unique index on reservations is a second line of defence.
+      // With Stripe the seat stays 'booked' while payment is pending, so the
+      // hold itself prevents double-booking during checkout.
       const claimed = await client.query(
         `UPDATE seats SET status = 'booked' WHERE id = $1 AND status = 'available'
          RETURNING id, slot_id, label, status`, [seatId]);
@@ -155,22 +283,99 @@ export function createApp(db: DbPool): { app: express.Express; server: HttpServe
           ? res.status(409).json({ error: 'Seat already booked' })
           : res.status(404).json({ error: 'Seat not found' });
       }
-      const seat = claimed.rows[0];
+      seat = claimed.rows[0];
       const price = await client.query(
-        `SELECT e.price_cents FROM seats se JOIN slots s ON s.id = se.slot_id
+        `SELECT e.price_cents, e.title FROM seats se JOIN slots s ON s.id = se.slot_id
          JOIN events e ON e.id = s.event_id WHERE se.id = $1`, [seatId]);
-      const payment = await createPaymentIntent(price.rows[0]?.price_cents ?? 0);
-      const reservation = (await client.query(
-        `INSERT INTO reservations (user_id, seat_id, payment_status) VALUES ($1,$2,$3) RETURNING *`,
-        [req.user!.id, seatId, payment.status])).rows[0];
+      priceCents = price.rows[0]?.price_cents ?? 0;
+      eventTitle = price.rows[0]?.title ?? 'Event ticket';
+
+      if (payments.provider === 'stripe' && priceCents > 0) {
+        // Hold first, charge second: reservation is pending_payment until the
+        // signed webhook confirms it. Free events skip Stripe entirely.
+        reservation = (await client.query(
+          `INSERT INTO reservations
+             (user_id, seat_id, status, payment_status, amount_cents, currency)
+           VALUES ($1,$2,'pending_payment','requires_payment',$3,$4) RETURNING *`,
+          [req.user!.id, seatId, priceCents, payments.currency])).rows[0];
+      } else if (priceCents === 0) {
+        reservation = (await client.query(
+          `INSERT INTO reservations
+             (user_id, seat_id, status, payment_status, amount_cents, currency)
+           VALUES ($1,$2,'confirmed','free',0,$3) RETURNING *`,
+          [req.user!.id, seatId, payments.currency])).rows[0];
+      } else {
+        const payment = await createPaymentIntent(priceCents, payments);
+        reservation = (await client.query(
+          `INSERT INTO reservations
+             (user_id, seat_id, status, payment_status, amount_cents, currency)
+           VALUES ($1,$2,'confirmed',$3,$4,$5) RETURNING *`,
+          [req.user!.id, seatId, payment.status, priceCents, payments.currency])).rows[0];
+        await client.query('COMMIT');
+        emitSeat(seat.slot_id, seat);
+        return res.status(201).json({ reservation, seat, payment });
+      }
       await client.query('COMMIT');
-      emitSeat(seat.slot_id, seat);
-      return res.status(201).json({ reservation, seat, payment });
     } catch (e: any) {
       await client.query('ROLLBACK').catch(() => undefined);
       if (e?.code === '23505') return res.status(409).json({ error: 'Seat already booked' });
       throw e;
     } finally { client.release(); }
+
+    emitSeat(seat.slot_id, seat);
+
+    if (reservation.status !== 'pending_payment') {
+      // Free event: confirmed immediately, no checkout.
+      return res.status(201).json({
+        reservation, seat,
+        payment: { provider: payments.provider, status: 'free', amountCents: 0, currency: payments.currency },
+      });
+    }
+
+    // Stripe: create the Checkout Session OUTSIDE the DB transaction (never
+    // hold a transaction open across a network call). If session creation
+    // fails, compensate: cancel the hold and free the seat, so a seat is
+    // never left held with no way to pay for it.
+    try {
+      const session = await createCheckoutSession(payments, {
+        reservationId: reservation.id,
+        userId: req.user!.id,
+        seatId,
+        eventTitle,
+        amountCents: priceCents,
+      });
+      const stored = await db.query(
+        `UPDATE reservations SET stripe_checkout_session_id = $2
+         WHERE id = $1 AND status = 'pending_payment' RETURNING *`,
+        [reservation.id, session.id]);
+      if (stored.rows.length) reservation = stored.rows[0];
+      return res.status(201).json({
+        reservation, seat,
+        payment: {
+          provider: 'stripe', status: 'requires_payment', amountCents: priceCents,
+          currency: payments.currency, checkoutUrl: session.checkoutUrl,
+          checkoutSessionId: session.id,
+        },
+      });
+    } catch (e) {
+      console.error('Stripe Checkout Session creation failed, releasing seat hold:', e);
+      const rollbackClient = await db.connect();
+      try {
+        await rollbackClient.query('BEGIN');
+        await rollbackClient.query(
+          `UPDATE reservations SET status = 'cancelled', payment_status = 'failed'
+           WHERE id = $1 AND status = 'pending_payment'`, [reservation.id]);
+        const freed = (await rollbackClient.query(
+          `UPDATE seats SET status = 'available' WHERE id = $1 AND status = 'booked'
+           RETURNING id, slot_id, label, status`, [seatId])).rows[0];
+        await rollbackClient.query('COMMIT');
+        if (freed) emitSeat(freed.slot_id, freed);
+      } catch (rollbackError) {
+        await rollbackClient.query('ROLLBACK').catch(() => undefined);
+        console.error('Failed to release seat hold after Stripe error:', rollbackError);
+      } finally { rollbackClient.release(); }
+      return res.status(502).json({ error: 'Payment provider unavailable — seat released, please try again' });
+    }
   }));
   app.get('/api/reservations/me', requireAuth, asyncH(async (req, res) => {
     const { rows } = await db.query(
@@ -186,9 +391,14 @@ export function createApp(db: DbPool): { app: express.Express; server: HttpServe
     const client = await db.connect();
     try {
       await client.query('BEGIN');
+      // Confirmed bookings and unpaid pending_payment holds can both be
+      // cancelled by their owner; either way the seat goes back on sale.
+      // (If a Stripe session for a cancelled hold is somehow paid later, the
+      // webhook only transitions pending_payment rows, so it cannot
+      // resurrect the booking — that payment would need a manual refund.)
       const cancelled = await client.query(
         `UPDATE reservations SET status = 'cancelled'
-         WHERE id = $1 AND user_id = $2 AND status = 'confirmed' RETURNING *`,
+         WHERE id = $1 AND user_id = $2 AND status IN ('confirmed','pending_payment') RETURNING *`,
         [req.params.id, req.user!.id]);
       if (!cancelled.rows.length) {
         await client.query('ROLLBACK');
@@ -204,10 +414,17 @@ export function createApp(db: DbPool): { app: express.Express; server: HttpServe
     finally { client.release(); }
   }));
 
-  // ---- Payments (simulated / Stripe-ready stub) --------------------------
+  // ---- Payments ----------------------------------------------------------
+  // Simulated intent (demo/CI). With Stripe, payment is a Checkout Session
+  // created by POST /api/reservations and confirmed by the webhook above.
   app.post('/api/payments/intent', requireAuth, asyncH(async (req, res) => {
     const { amountCents } = z.object({ amountCents: z.number().int().min(0) }).parse(req.body);
-    res.status(201).json({ payment: await createPaymentIntent(amountCents) });
+    if (payments.provider === 'stripe') {
+      return res.status(400).json({
+        error: 'Stripe payments are created during booking: POST /api/reservations returns payment.checkoutUrl',
+      });
+    }
+    return res.status(201).json({ payment: await createPaymentIntent(amountCents, payments) });
   }));
 
   app.use((_req, res) => res.status(404).json({ error: 'Not found' }));

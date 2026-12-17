@@ -22,7 +22,13 @@ services:
       JWT_SECRET: change-me-in-production
       PORT: "3000"
       SEED_ON_START: "true"
-      PAYMENT_PROVIDER: simulated
+      # Simulated by default. For Stripe test mode, set these in a local
+      # .env next to this file (gitignored) — never commit real keys.
+      PAYMENT_PROVIDER: ${PAYMENT_PROVIDER:-simulated}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:4200}
+      STRIPE_CURRENCY: ${STRIPE_CURRENCY:-eur}
     depends_on:
       db:
         condition: service_healthy

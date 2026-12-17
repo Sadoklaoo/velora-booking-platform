@@ -241,7 +241,15 @@ export class EventDetailPage implements OnInit, OnDestroy {
     try {
       for (const seat of seats) {
         try {
-          await this.api.book(seat.id);
+          const res = await this.api.book(seat.id);
+          if (res.payment?.checkoutUrl) {
+            // Stripe: seat is held pending payment — hand off to Checkout.
+            // (Checkout is per-seat; any other selected seats stay available
+            // and can be booked after returning from payment.)
+            this.toast.info(`Seat ${seat.label} held — redirecting to secure checkout…`);
+            window.location.href = res.payment.checkoutUrl;
+            return;
+          }
           booked.push(seat.label);
         } catch (e: any) {
           if (e?.status === 409) lost.push(seat.label);

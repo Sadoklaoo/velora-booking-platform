@@ -22,7 +22,7 @@ flowchart LR
         WS[Socket.io<br/>per-slot rooms]
     end
     DB[(PostgreSQL 16<br/>users · venues · events<br/>slots · seats · reservations)]
-    PAY[Payment provider<br/>simulated / Stripe-ready stub]
+    PAY[Payment provider<br/>simulated default / Stripe Checkout test mode]
 
     WEB -- "REST + JWT" --> API
     FLU -- "REST + JWT" --> API
@@ -68,6 +68,7 @@ slot's seat map, so other screens grey the seat out instantly.
 | Database | PostgreSQL 16, hand-written SQL, transactions |
 | Web | Angular 19, standalone components, signals, HttpClient |
 | Mobile | Flutter (skeleton: events + login) |
+| Payments | Simulated by default; Stripe Checkout (test mode) + signed webhooks |
 | Docs | OpenAPI 3 + Swagger UI at `/api/docs` |
 | Tests | Vitest + Supertest against in-memory PostgreSQL (pg-mem) |
 | DevOps | Docker, Docker Compose, GitHub Actions CI |
@@ -80,7 +81,7 @@ slot's seat map, so other screens grey the seat out instantly.
 - Book / cancel seats; cancellation frees the seat and broadcasts it
 - My bookings page
 - Admin: create venue + event + slot with generated seat map (rows × seats)
-- Simulated checkout with a Stripe-ready payment abstraction (no real keys)
+- Simulated checkout by default (no keys); optional **Stripe Checkout in test mode** — seat held as `pending_payment`, signed webhook confirms or releases it
 - Health endpoint, central error handling, input validation everywhere
 
 ## Run it
@@ -115,12 +116,57 @@ For local dev against a real PostgreSQL instead: copy `.env.example` to
 | Admin | `admin@example.com` | `Admin123!` |
 | User | `demo@example.com` | `Demo123!` |
 
+## Payments: Stripe test mode (optional)
+
+Simulated payments are the default — everything above works with no keys.
+To try real Stripe Checkout **in test mode** (no real money moves):
+
+1. Create a free Stripe account and copy your **test** secret key
+   (`sk_test_...`) from https://dashboard.stripe.com/test/apikeys
+2. Install the [Stripe CLI](https://docs.stripe.com/stripe-cli) and forward
+   webhooks to the API; it prints a webhook signing secret (`whsec_...`):
+
+   ```bash
+   stripe listen --forward-to localhost:3000/api/payments/stripe/webhook
+   ```
+
+3. Put the values in a local `.env` next to `docker-compose.yml`
+   (gitignored — **never commit keys**), then start the stack:
+
+   ```bash
+   PAYMENT_PROVIDER=stripe
+   STRIPE_SECRET_KEY=sk_test_...
+   STRIPE_WEBHOOK_SECRET=whsec_...
+   APP_BASE_URL=http://localhost:4200
+   # STRIPE_CURRENCY=eur   # optional, this is the default
+   ```
+
+   ```bash
+   docker compose up --build
+   ```
+
+4. Book a paid event: the seat is held as `pending_payment` (nobody else can
+   take it) and you are redirected to Stripe Checkout. Pay with the test
+   card **4242 4242 4242 4242**, any future expiry, any CVC.
+5. Stripe calls the webhook; only a signature-verified
+   `checkout.session.completed` with `payment_status=paid` flips the
+   reservation to `confirmed` / `paid`. If the session expires (30 minutes)
+   or the payment fails, the hold is cancelled and the seat is freed and
+   broadcast live. Duplicate webhook deliveries are idempotent.
+
+Free events skip Stripe and confirm immediately. Live keys (`sk_live_...`)
+are refused by the API on purpose — this integration is test-mode only.
+Checkout is per seat: with several seats selected, you pay for the first,
+then book the rest after returning.
+
+
 ## Tests
 
 ```bash
-cd backend && npm test        # 12 tests: auth, admin, catalogue,
+cd backend && npm test        # 22 tests: auth, admin, catalogue,
                               # 10-way same-seat race, cancel/rebook,
-                              # WebSocket broadcast, simulated payments
+                              # WebSocket broadcast, simulated payments,
+                              # Stripe checkout + signed-webhook flow (offline)
 cd frontend && npx ng build   # production build
 ```
 
@@ -142,7 +188,8 @@ so CI needs no Docker; production runs the identical code on PostgreSQL 16.
 | POST | `/api/reservations` | user | Book a seat (409 if taken) |
 | GET | `/api/reservations/me` | user | My bookings |
 | DELETE | `/api/reservations/:id` | user | Cancel, seat freed + broadcast |
-| POST | `/api/payments/intent` | user | Simulated payment intent |
+| POST | `/api/payments/intent` | user | Simulated payment intent (simulated provider only) |
+| POST | `/api/payments/stripe/webhook` | Stripe | Signed webhook: confirms/releases `pending_payment` holds |
 
 WebSocket: emit `join-slot` with a slot id, listen for `seat:updated`.
 Full spec: `GET /api/openapi.json` / Swagger UI at `/api/docs`.
@@ -170,12 +217,12 @@ booked seats update in real time for everyone viewing the slot via Socket.io:
 
 - Built a real-time event booking platform (Node.js/TypeScript, Angular, PostgreSQL, Socket.io) with live seat maps that update across clients via WebSocket rooms, JWT auth with role-based admin, and an OpenAPI-documented REST API.
 - Designed concurrency-safe seat reservations using atomic SQL updates inside transactions plus a partial unique index, guaranteeing no double-booking under parallel load — proven by an automated test racing 10 simultaneous bookings on one seat (1 succeeds, 9 rejected).
-- Shipped with Docker Compose (API + PostgreSQL + Angular/Nginx), GitHub Actions CI (typecheck, tests, production builds), seed data, and a Stripe-ready simulated payment layer.
+- Shipped with Docker Compose (API + PostgreSQL + Angular/Nginx), GitHub Actions CI (typecheck, tests, production builds), seed data, and a payment layer that is simulated by default with optional Stripe Checkout (test mode) confirmed via signature-verified, idempotent webhooks.
 
 ## Roadmap
 
-- [ ] Stripe test-mode checkout + webhook confirmation
-- [ ] Seat holds with TTL (reserve for 5 minutes while paying)
+- [x] Stripe test-mode checkout + webhook confirmation
+- [ ] Seat holds with TTL for the simulated flow (Stripe holds already expire with the 30-minute Checkout Session)
 - [ ] Flutter seat map with live updates; publish web demo
 - [ ] Refresh tokens, rate limiting, pagination/search for events
 - [ ] Deploy: API + Postgres on a PaaS, Angular on static hosting

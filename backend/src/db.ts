@@ -60,13 +60,21 @@ CREATE TABLE IF NOT EXISTS reservations (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   seat_id UUID NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
-  status TEXT NOT NULL DEFAULT 'confirmed' CHECK (status IN ('confirmed','cancelled')),
+  status TEXT NOT NULL DEFAULT 'confirmed'
+    CHECK (status IN ('confirmed','cancelled','pending_payment')),
   payment_status TEXT NOT NULL DEFAULT 'simulated_paid',
+  amount_cents INTEGER,
+  currency TEXT,
+  stripe_checkout_session_id TEXT,
+  stripe_payment_intent_id TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
--- Belt-and-braces: at most one confirmed reservation per seat, enforced by the DB.
-CREATE UNIQUE INDEX IF NOT EXISTS one_confirmed_reservation_per_seat
-  ON reservations (seat_id) WHERE status = 'confirmed';
+-- Idempotent migrations for databases created before Stripe checkout existed
+-- (e.g. an existing Docker volume): safe to run on every startup.
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS amount_cents INTEGER;
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS currency TEXT;
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS stripe_checkout_session_id TEXT;
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS stripe_payment_intent_id TEXT;
 `;
 
 export async function migrate(db: DbPool): Promise<void> {
@@ -74,4 +82,26 @@ export async function migrate(db: DbPool): Promise<void> {
   for (const stmt of SCHEMA_SQL.split(/;\s*\n/).map((s) => s.trim()).filter(Boolean)) {
     await db.query(stmt);
   }
+  // Widen the status CHECK on pre-Stripe databases (their constraint only
+  // allows confirmed/cancelled and would reject 'pending_payment' holds).
+  // PostgreSQL names the inline constraint reservations_status_check; drop
+  // and re-add it with the full status list. On a fresh DB this is a no-op
+  // equivalent. (pg-mem names inline constraints differently, but its schema
+  // is always created fresh from SCHEMA_SQL above, which already includes
+  // pending_payment — the extra named constraint is then simply additive.)
+  await db.query('ALTER TABLE reservations DROP CONSTRAINT IF EXISTS reservations_status_check')
+    .catch(() => undefined);
+  await db.query(
+    `ALTER TABLE reservations ADD CONSTRAINT reservations_status_check
+     CHECK (status IN ('confirmed','cancelled','pending_payment'))`)
+    .catch((e: any) => { if (e?.code !== '42710') throw e; }); // already exists
+  // Belt-and-braces: at most one ACTIVE reservation per seat — confirmed OR
+  // held pending payment — enforced by the DB, not just the seat-status flip.
+  // (Replaces the old confirmed-only index; drop/recreate keeps it idempotent.)
+  await db.query('DROP INDEX IF EXISTS one_confirmed_reservation_per_seat');
+  await db.query('DROP INDEX IF EXISTS one_active_reservation_per_seat');
+  await db.query(
+    `CREATE UNIQUE INDEX one_active_reservation_per_seat
+     ON reservations (seat_id) WHERE status IN ('confirmed','pending_payment')`);
 }
+

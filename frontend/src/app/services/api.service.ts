@@ -16,6 +16,12 @@ export interface Seat { id: string; slot_id: string; label: string; status: 'ava
 export interface Reservation {
   id: string; status: string; seat_label: string; event_title: string;
   starts_at: string; venue_name: string; payment_status: string;
+  amount_cents?: number | null; currency?: string | null;
+}
+export interface Payment {
+  provider: string; status: string; amountCents: number; currency?: string;
+  /** Present only with Stripe: redirect the browser here to pay. */
+  checkoutUrl?: string; checkoutSessionId?: string;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -48,7 +54,9 @@ export class ApiService {
   events() { return this.get<{ events: EventItem[] }>('/api/events'); }
   event(id: string) { return this.get<{ event: EventItem; slots: Slot[] }>(`/api/events/${id}`); }
   seats(slotId: string) { return this.get<{ seats: Seat[] }>(`/api/slots/${slotId}/seats`); }
-  book(seatId: string) { return this.post<{ reservation: Reservation }>('/api/reservations', { seatId }); }
+  book(seatId: string) {
+    return this.post<{ reservation: Reservation; payment: Payment }>('/api/reservations', { seatId });
+  }
   myBookings() { return this.get<{ reservations: Reservation[] }>('/api/reservations/me'); }
   cancel(id: string) {
     return firstValueFrom(this.http.delete(`${API_BASE}/api/reservations/${id}`, this.headers()));
