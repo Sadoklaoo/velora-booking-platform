@@ -75,6 +75,20 @@ ALTER TABLE reservations ADD COLUMN IF NOT EXISTS amount_cents INTEGER;
 ALTER TABLE reservations ADD COLUMN IF NOT EXISTS currency TEXT;
 ALTER TABLE reservations ADD COLUMN IF NOT EXISTS stripe_checkout_session_id TEXT;
 ALTER TABLE reservations ADD COLUMN IF NOT EXISTS stripe_payment_intent_id TEXT;
+-- Rotating refresh tokens: only the SHA-256 hash is stored. family_id groups
+-- every rotation of one login session so reuse can revoke the whole family.
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  family_id UUID NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  replaced_by_id UUID REFERENCES refresh_tokens(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS refresh_tokens_family_idx ON refresh_tokens (family_id);
+CREATE INDEX IF NOT EXISTS refresh_tokens_user_idx ON refresh_tokens (user_id);
 `;
 
 export async function migrate(db: DbPool): Promise<void> {

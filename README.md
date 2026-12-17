@@ -75,14 +75,14 @@ slot's seat map, so other screens grey the seat out instantly.
 
 ## Features
 
-- Register / login (JWT, hashed passwords), role-based admin
-- Browse venues & events, event detail with time slots and live seat counts
+- Register / login (short-lived JWT access tokens + **rotating, revocable refresh tokens** with reuse detection, hashed passwords), role-based admin
+- Browse venues & events with **search, city filter, sorting and pagination**, event detail with time slots and live seat counts
 - Interactive seat map with **real-time updates** over WebSockets
 - Book / cancel seats; cancellation frees the seat and broadcasts it
 - My bookings page
 - Admin: create venue + event + slot with generated seat map (rows × seats)
 - Simulated checkout by default (no keys); optional **Stripe Checkout in test mode** — seat held as `pending_payment`, signed webhook confirms or releases it
-- Health endpoint, central error handling, input validation everywhere
+- **Rate limiting** (strict on auth routes; health + Stripe webhook exempt), health endpoint, central error handling, input validation everywhere
 
 ## Run it
 
@@ -160,13 +160,36 @@ Checkout is per seat: with several seats selected, you pay for the first,
 then book the rest after returning.
 
 
+## Auth, rate limiting & event search
+
+- **Access tokens** are short-lived JWTs (default 15 min, `ACCESS_TOKEN_TTL`).
+  Expired ones return `401 { error: "token_expired" }` so clients can refresh.
+- **Refresh tokens** are opaque, stored only as SHA-256 hashes, and **rotate**
+  on every `POST /api/auth/refresh`. Reusing an already-rotated token revokes
+  the whole session family (theft detection). `POST /api/auth/logout` revokes
+  the family and is idempotent. The Angular app refreshes once on
+  `token_expired` (single-flight) and retries the original request.
+  Lifetime: `REFRESH_TOKEN_TTL_DAYS` (default 7).
+- **Rate limiting** (`express-rate-limit`, standard `RateLimit` headers, JSON
+  429): general `/api` limit default 300/15 min/IP (`RATE_LIMIT_MAX`,
+  `RATE_LIMIT_WINDOW_MS`), stricter auth limit default 20/15 min
+  (`AUTH_RATE_LIMIT_MAX`). `/health` and the Stripe webhook are exempt.
+  Behind one reverse-proxy hop set `TRUST_PROXY=1`; locally (API exposed
+  directly) leave it unset. `RATE_LIMIT_ENABLED=false` disables it.
+- **Events**: `GET /api/events?q=&city=&page=1&limit=12&sort=starts_at_asc`
+  — case-insensitive search across title/description/venue, city filter,
+  `starts_at_asc|starts_at_desc|price_asc|price_desc` sorting, and a
+  `pagination { page, limit, total, totalPages, hasNext, hasPrev }` block
+  alongside the original `events` array.
+
 ## Tests
 
 ```bash
-cd backend && npm test        # 22 tests: auth, admin, catalogue,
+cd backend && npm test        # 32 tests: auth + refresh-token rotation/reuse,
                               # 10-way same-seat race, cancel/rebook,
                               # WebSocket broadcast, simulated payments,
-                              # Stripe checkout + signed-webhook flow (offline)
+                              # Stripe checkout + signed-webhook flow (offline),
+                              # rate limiting, events search/pagination
 cd frontend && npx ng build   # production build
 ```
 
@@ -178,10 +201,12 @@ so CI needs no Docker; production runs the identical code on PostgreSQL 16.
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | GET | `/health` | – | Health check |
-| POST | `/api/auth/register` · `/api/auth/login` | – | Get JWT |
+| POST | `/api/auth/register` · `/api/auth/login` | – | Access + refresh token pair |
+| POST | `/api/auth/refresh` | – | Rotate refresh token (reuse revokes the session family) |
+| POST | `/api/auth/logout` | – | Revoke refresh-token family (idempotent) |
 | GET | `/api/auth/me` | user | Current user |
 | GET / POST | `/api/venues` | – / admin | List / create venue |
-| GET / POST | `/api/events` | – / admin | List / create event |
+| GET / POST | `/api/events` | – / admin | List (`?q=&city=&page=&limit=&sort=`, paginated) / create event |
 | GET | `/api/events/:id` | – | Event + slots with seat counts |
 | POST | `/api/events/:id/slots` | admin | Create slot + seat map |
 | GET | `/api/slots/:id/seats` | – | Seat map |
@@ -215,7 +240,7 @@ booked seats update in real time for everyone viewing the slot via Socket.io:
 
 ## CV bullet points
 
-- Built a real-time event booking platform (Node.js/TypeScript, Angular, PostgreSQL, Socket.io) with live seat maps that update across clients via WebSocket rooms, JWT auth with role-based admin, and an OpenAPI-documented REST API.
+- Built a real-time event booking platform (Node.js/TypeScript, Angular, PostgreSQL, Socket.io) with live seat maps that update across clients via WebSocket rooms, JWT auth with role-based admin, rotating refresh tokens with reuse detection, rate limiting, searchable/paginated catalogue, and an OpenAPI-documented REST API.
 - Designed concurrency-safe seat reservations using atomic SQL updates inside transactions plus a partial unique index, guaranteeing no double-booking under parallel load — proven by an automated test racing 10 simultaneous bookings on one seat (1 succeeds, 9 rejected).
 - Shipped with Docker Compose (API + PostgreSQL + Angular/Nginx), GitHub Actions CI (typecheck, tests, production builds), seed data, and a payment layer that is simulated by default with optional Stripe Checkout (test mode) confirmed via signature-verified, idempotent webhooks.
 
@@ -224,7 +249,7 @@ booked seats update in real time for everyone viewing the slot via Socket.io:
 - [x] Stripe test-mode checkout + webhook confirmation
 - [ ] Seat holds with TTL for the simulated flow (Stripe holds already expire with the 30-minute Checkout Session)
 - [ ] Flutter seat map with live updates; publish web demo
-- [ ] Refresh tokens, rate limiting, pagination/search for events
+- [x] Refresh tokens, rate limiting, pagination/search for events
 - [ ] Deploy: API + Postgres on a PaaS, Angular on static hosting
 
 ## Project layout

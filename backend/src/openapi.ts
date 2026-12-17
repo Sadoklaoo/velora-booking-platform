@@ -1,20 +1,28 @@
 export const openApiSpec = {
   openapi: '3.0.3',
   info: { title: 'Real-time Booking Platform API', version: '1.0.0',
-    description: 'Venues, events, seat reservations with concurrency-safe booking and live WebSocket seat updates.' },
+    description: 'Venues, events (paginated/searchable), seat reservations with concurrency-safe booking, live WebSocket seat updates, rotating refresh tokens and rate limiting (429 + RateLimit headers; /health and the Stripe webhook are exempt).' },
   servers: [{ url: '/' }],
   components: { securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } } },
   paths: {
     '/health': { get: { summary: 'Health check', responses: { '200': { description: 'OK' } } } },
-    '/api/auth/register': { post: { summary: 'Register', responses: { '201': { description: 'Token + user' }, '409': { description: 'Email taken' } } } },
-    '/api/auth/login': { post: { summary: 'Login', responses: { '200': { description: 'Token + user' }, '401': { description: 'Bad credentials' } } } },
-    '/api/auth/me': { get: { summary: 'Current user', security: [{ bearerAuth: [] }], responses: { '200': { description: 'User' } } } },
+    '/api/auth/register': { post: { summary: 'Register', description: 'Returns { token, accessToken, refreshToken, user }. Access JWT is short-lived (default 15m); refresh token rotates on use.', responses: { '201': { description: 'Access + refresh token pair + user' }, '409': { description: 'Email taken' }, '429': { description: 'Too many requests (auth rate limit)' } } } },
+    '/api/auth/login': { post: { summary: 'Login', description: 'Returns { token, accessToken, refreshToken, user }. token is a backward-compatible alias of accessToken.', responses: { '200': { description: 'Access + refresh token pair + user' }, '401': { description: 'Bad credentials' }, '429': { description: 'Too many requests (auth rate limit)' } } } },
+    '/api/auth/refresh': { post: { summary: 'Rotate refresh token', description: 'Body { refreshToken }. The presented token is revoked and a new access+refresh pair in the same family is returned. Reusing an already-rotated token revokes the whole family (reuse detection).', responses: { '200': { description: 'New access + refresh token pair + user' }, '401': { description: 'invalid_refresh_token | refresh_token_expired' }, '429': { description: 'Too many requests (auth rate limit)' } } } },
+    '/api/auth/logout': { post: { summary: 'Log out (revoke refresh-token family)', description: 'Body { refreshToken }. Idempotent: unknown/missing tokens still return 200.', responses: { '200': { description: '{ ok: true }' } } } },
+    '/api/auth/me': { get: { summary: 'Current user', security: [{ bearerAuth: [] }], responses: { '200': { description: 'User' }, '401': { description: 'token_expired when the access JWT has expired (refresh and retry)' } } } },
     '/api/venues': {
       get: { summary: 'List venues', responses: { '200': { description: 'Venues' } } },
       post: { summary: 'Create venue (admin)', security: [{ bearerAuth: [] }], responses: { '201': { description: 'Venue' } } },
     },
     '/api/events': {
-      get: { summary: 'List events', responses: { '200': { description: 'Events with venue' } } },
+      get: { summary: 'List events (paginated, searchable)', parameters: [
+        { name: 'q', in: 'query', schema: { type: 'string', maxLength: 100 }, description: 'Case-insensitive search across title, description, venue name/city' },
+        { name: 'city', in: 'query', schema: { type: 'string', maxLength: 100 }, description: 'Filter by venue city (case-insensitive)' },
+        { name: 'page', in: 'query', schema: { type: 'integer', minimum: 1, default: 1 } },
+        { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50, default: 12 } },
+        { name: 'sort', in: 'query', schema: { type: 'string', enum: ['starts_at_asc', 'starts_at_desc', 'price_asc', 'price_desc'], default: 'starts_at_asc' } },
+      ], responses: { '200': { description: '{ events: [...with venue_name/venue_city], pagination: { page, limit, total, totalPages, hasNext, hasPrev } }' }, '400': { description: 'Invalid query params' }, '429': { description: 'Too many requests' } } },
       post: { summary: 'Create event (admin)', security: [{ bearerAuth: [] }], responses: { '201': { description: 'Event' } } },
     },
     '/api/events/{id}': { get: { summary: 'Event detail with slots', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { '200': { description: 'Event' }, '404': { description: 'Not found' } } } },

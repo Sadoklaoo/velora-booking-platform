@@ -1,7 +1,8 @@
 import { CommonModule } from '@angular/common';
-import { Component, OnInit, computed, inject, signal } from '@angular/core';
-import { RouterLink } from '@angular/router';
-import { ApiService, type EventItem } from '../services/api.service';
+import { Component, OnDestroy, OnInit, computed, inject, signal } from '@angular/core';
+import { FormsModule } from '@angular/forms';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
+import { ApiService, type EventItem, type EventQuery, type Pagination } from '../services/api.service';
 import { dayOfMonth, errMsg, formatPrice, monthShort, timeShort, weekdayShort } from './shared';
 
 interface EventCard extends EventItem {
@@ -10,7 +11,7 @@ interface EventCard extends EventItem {
 }
 
 @Component({
-  selector: 'app-events', standalone: true, imports: [CommonModule, RouterLink],
+  selector: 'app-events', standalone: true, imports: [CommonModule, FormsModule, RouterLink],
   template: `
     <section class="hero container">
       <span class="eyebrow">Budapest · Live now</span>
@@ -20,7 +21,7 @@ interface EventCard extends EventItem {
         in real time. When a seat goes, it goes for everyone, instantly.
       </p>
       <div class="hero-stats">
-        <div class="hero-stat"><b>{{ events().length || '—' }}</b><span>Upcoming events</span></div>
+        <div class="hero-stat"><b>{{ pagination()?.total ?? '—' }}</b><span>Upcoming events</span></div>
         <div class="hero-stat"><b>{{ totalAvailable() ?? '—' }}</b><span>Seats available</span></div>
         <div class="hero-stat">
           <b><span class="live-dot"></span>Live</b><span>Real-time availability</span>
@@ -32,6 +33,26 @@ interface EventCard extends EventItem {
       <div class="section-head">
         <h2>Upcoming events</h2>
         <span class="muted">Prices include booking fee</span>
+      </div>
+
+      <div class="events-toolbar">
+        <label class="toolbar-search">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="1.8"/><path d="m20 20-3.8-3.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <input type="search" [(ngModel)]="query" name="q" (ngModelChange)="onSearch()"
+                 placeholder="Search events, venues, cities…" aria-label="Search events">
+        </label>
+        <select [(ngModel)]="city" name="city" (ngModelChange)="onFilterChange()"
+                aria-label="Filter by city">
+          <option value="">All cities</option>
+          @for (c of cities(); track c) { <option [value]="c">{{ c }}</option> }
+        </select>
+        <select [(ngModel)]="sort" name="sort" (ngModelChange)="onFilterChange()"
+                aria-label="Sort events">
+          <option value="starts_at_asc">Soonest first</option>
+          <option value="starts_at_desc">Latest first</option>
+          <option value="price_asc">Price: low to high</option>
+          <option value="price_desc">Price: high to low</option>
+        </select>
       </div>
 
       @if (error()) {
@@ -87,21 +108,50 @@ interface EventCard extends EventItem {
           } @empty {
             @if (!error()) {
               <div class="empty-state">
-                <h3>Nothing on the calendar yet</h3>
-                <p>Seed the API or sign in as admin to create the first event.</p>
-                <a class="btn btn-outline" routerLink="/login">Sign in as admin</a>
+                @if (query || city) {
+                  <h3>No events match your search</h3>
+                  <p>Try a different search term or city.</p>
+                  <button class="btn btn-outline" type="button" (click)="clearFilters()">Clear filters</button>
+                } @else {
+                  <h3>Nothing on the calendar yet</h3>
+                  <p>Seed the API or sign in as admin to create the first event.</p>
+                  <a class="btn btn-outline" routerLink="/login">Sign in as admin</a>
+                }
               </div>
             }
           }
         </div>
+
+        @if (pagination(); as pg) {
+          @if (pg.totalPages > 1) {
+            <nav class="pagination" aria-label="Events pages">
+              <button class="btn btn-outline" type="button" [disabled]="!pg.hasPrev || loading()"
+                      (click)="goToPage(pg.page - 1)">← Previous</button>
+              <span class="pagination-info">Page {{ pg.page }} of {{ pg.totalPages }} · {{ pg.total }} events</span>
+              <button class="btn btn-outline" type="button" [disabled]="!pg.hasNext || loading()"
+                      (click)="goToPage(pg.page + 1)">Next →</button>
+            </nav>
+          }
+        }
       }
     </section>`,
 })
-export class EventsPage implements OnInit {
+export class EventsPage implements OnInit, OnDestroy {
   private api = inject(ApiService);
+  private route = inject(ActivatedRoute);
+  private router = inject(Router);
   events = signal<EventCard[]>([]);
+  pagination = signal<Pagination | null>(null);
+  cities = signal<string[]>([]);
   error = signal('');
   loading = signal(true);
+
+  query = '';
+  city = '';
+  sort: NonNullable<EventQuery['sort']> = 'starts_at_asc';
+  private page = 1;
+  private debounce: ReturnType<typeof setTimeout> | null = null;
+  private requestSeq = 0;
 
   totalAvailable = computed(() => {
     const known = this.events().filter((e) => e.available !== null);
@@ -112,8 +162,67 @@ export class EventsPage implements OnInit {
   time = timeShort; price = formatPrice;
 
   async ngOnInit() {
+    const params = this.route.snapshot.queryParamMap;
+    this.query = params.get('q') ?? '';
+    this.city = params.get('city') ?? '';
+    const sort = params.get('sort');
+    if (sort === 'starts_at_desc' || sort === 'price_asc' || sort === 'price_desc') {
+      this.sort = sort;
+    }
+    this.page = Math.max(1, Number(params.get('page')) || 1);
+    // City options come from venues so filtering never shrinks the list.
+    this.api.venues()
+      .then(({ venues }) => this.cities.set(
+        [...new Set(venues.map((v) => v.city))].sort((a, b) => a.localeCompare(b))))
+      .catch(() => undefined);
+    await this.load();
+  }
+
+  ngOnDestroy() {
+    if (this.debounce) clearTimeout(this.debounce);
+  }
+
+  onSearch() {
+    if (this.debounce) clearTimeout(this.debounce);
+    this.debounce = setTimeout(() => { this.page = 1; void this.load(); }, 300);
+  }
+  onFilterChange() {
+    this.page = 1;
+    void this.load();
+  }
+  clearFilters() {
+    this.query = ''; this.city = ''; this.page = 1;
+    void this.load();
+  }
+  goToPage(page: number) {
+    this.page = page;
+    void this.load();
+  }
+
+  private syncUrl() {
+    void this.router.navigate([], {
+      relativeTo: this.route, replaceUrl: true,
+      queryParams: {
+        q: this.query || null, city: this.city || null,
+        sort: this.sort === 'starts_at_asc' ? null : this.sort,
+        page: this.page > 1 ? this.page : null,
+      },
+    });
+  }
+
+  private async load() {
+    const seq = ++this.requestSeq;
+    this.loading.set(true);
+    this.error.set('');
+    this.syncUrl();
     try {
-      const { events } = await this.api.events();
+      const { events, pagination } = await this.api.events({
+        q: this.query.trim() || undefined,
+        city: this.city || undefined,
+        page: this.page, limit: 12, sort: this.sort,
+      });
+      if (seq !== this.requestSeq) return; // a newer search superseded this one
+      this.pagination.set(pagination);
       // Availability lives on slots — fetch per event, degrade gracefully.
       const cards = await Promise.all(events.map(async (e): Promise<EventCard> => {
         try {
@@ -127,11 +236,14 @@ export class EventsPage implements OnInit {
           return { ...e, available: null, total: null };
         }
       }));
+      if (seq !== this.requestSeq) return;
       this.events.set(cards);
     } catch (e) {
+      if (seq !== this.requestSeq) return;
       this.error.set(`Could not load events (${errMsg(e)}). Is the API running on :3000?`);
+      this.events.set([]);
     } finally {
-      this.loading.set(false);
+      if (seq === this.requestSeq) this.loading.set(false);
     }
   }
 }

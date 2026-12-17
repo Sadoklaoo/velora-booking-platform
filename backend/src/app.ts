@@ -1,10 +1,15 @@
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { createServer, type Server as HttpServer } from 'http';
 import { Server as SocketServer } from 'socket.io';
 import swaggerUi from 'swagger-ui-express';
 import { z } from 'zod';
-import { hashPassword, requireAdmin, requireAuth, signToken, verifyPassword } from './auth';
+import {
+  hashPassword, issueTokenPair, requireAdmin, requireAuth, resolveAuthConfig,
+  revokeRefreshToken, rotateRefreshToken, verifyPassword,
+  type AuthConfigOverrides,
+} from './auth';
 import type { DbPool } from './db';
 import { openApiSpec } from './openapi';
 import {
@@ -16,9 +21,29 @@ const uuid = z.string().uuid();
 const asyncH = (fn: (req: Request, res: Response) => Promise<unknown>) =>
   (req: Request, res: Response, next: NextFunction) => fn(req, res).catch(next);
 
+export interface RateLimitOptions {
+  /** Window length in ms (default 15 min, env RATE_LIMIT_WINDOW_MS). */
+  windowMs?: number;
+  /** General /api limit per IP per window (default 300, env RATE_LIMIT_MAX). */
+  max?: number;
+  /** Stricter login/register/refresh limit (default 20, env AUTH_RATE_LIMIT_MAX). */
+  authMax?: number;
+  /** Set false to disable rate limiting entirely (tests, local debugging). */
+  enabled?: boolean;
+}
+
 export interface AppOptions {
   /** Payment config overrides — tests inject a fake Stripe client here. */
   payments?: PaymentConfigOverrides;
+  /** Access/refresh token lifetimes — tests inject short TTLs here. */
+  auth?: AuthConfigOverrides;
+  /** Rate limits — tests inject a low auth limit to observe 429s. */
+  rateLimit?: RateLimitOptions;
+}
+
+function positiveInt(value: string | undefined, fallback: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
 export function createApp(
@@ -27,7 +52,39 @@ export function createApp(
 ): { app: express.Express; server: HttpServer; io: SocketServer } {
   // Throws at startup if PAYMENT_PROVIDER=stripe but the key is missing/live.
   const payments: PaymentConfig = resolvePaymentConfig(process.env, options.payments);
+  const authConfig = resolveAuthConfig(process.env, options.auth);
   const app = express();
+  // Behind a reverse proxy (one hop), set TRUST_PROXY=1 so rate limiting
+  // keys on the real client IP from X-Forwarded-For instead of the proxy's.
+  // Left off by default: trusting the header without a proxy would let
+  // clients spoof IPs and dodge the limits. Docker Compose here exposes the
+  // API directly, so no proxy setting is needed locally.
+  if (process.env.TRUST_PROXY) {
+    const hops = Number(process.env.TRUST_PROXY);
+    app.set('trust proxy', Number.isFinite(hops) ? hops : process.env.TRUST_PROXY === 'true');
+  }
+  // Rate limiting: generous general limit, strict auth limit. /health and
+  // the Stripe webhook are registered BEFORE the general limiter (below) and
+  // are therefore exempt — health checks and Stripe retries must never be
+  // throttled. Disable with RATE_LIMIT_ENABLED=false or options.
+  const rl = options.rateLimit ?? {};
+  const rateLimitEnabled = rl.enabled ?? process.env.RATE_LIMIT_ENABLED !== 'false';
+  const windowMs = rl.windowMs ?? positiveInt(process.env.RATE_LIMIT_WINDOW_MS, 15 * 60 * 1000);
+  const tooMany = (_req: Request, res: Response) =>
+    res.status(429).json({ error: 'Too many requests, please try again later.' });
+  const limiter = (max: number) => rateLimit({
+    windowMs, limit: max, standardHeaders: true, legacyHeaders: false,
+    handler: tooMany,
+    // We deliberately key on req.ip; silence the library's proxy-header
+    // validation (TRUST_PROXY handling above is the operator's call).
+    validate: { xForwardedForHeader: false, trustProxy: false },
+  });
+  const generalLimiter = rateLimitEnabled
+    ? limiter(rl.max ?? positiveInt(process.env.RATE_LIMIT_MAX, 300))
+    : (_req: Request, _res: Response, next: NextFunction) => next();
+  const authLimiter = rateLimitEnabled
+    ? limiter(rl.authMax ?? positiveInt(process.env.AUTH_RATE_LIMIT_MAX, 20))
+    : (_req: Request, _res: Response, next: NextFunction) => next();
   const server = createServer(app);
   const io = new SocketServer(server, { cors: { origin: '*' } });
 
@@ -160,28 +217,54 @@ export function createApp(
     res.json({ status: 'ok', service: 'booking-platform-api', time: new Date().toISOString() });
   }));
 
+  // Everything under /api from here on is rate-limited (webhook + health
+  // above are exempt; auth routes additionally get the strict limiter).
+  app.use('/api', generalLimiter);
+
   // ---- Auth -------------------------------------------------------------
   const creds = z.object({
     email: z.string().email(), password: z.string().min(8), name: z.string().min(1).optional(),
   });
-  app.post('/api/auth/register', asyncH(async (req, res) => {
+  app.post('/api/auth/register', authLimiter, asyncH(async (req, res) => {
     const body = creds.extend({ name: z.string().min(1) }).parse(req.body);
     const existing = await db.query('SELECT id FROM users WHERE email = $1', [body.email.toLowerCase()]);
     if (existing.rows.length) return res.status(409).json({ error: 'Email already registered' });
     const { rows } = await db.query(
       'INSERT INTO users (email, name, password_hash) VALUES ($1,$2,$3) RETURNING id, email, name, role',
       [body.email.toLowerCase(), body.name, await hashPassword(body.password)]);
-    const user = rows[0];
-    return res.status(201).json({ token: signToken(user), user });
+    return res.status(201).json(await issueTokenPair(db, rows[0], authConfig));
   }));
-  app.post('/api/auth/login', asyncH(async (req, res) => {
+  app.post('/api/auth/login', authLimiter, asyncH(async (req, res) => {
     const body = creds.parse(req.body);
     const { rows } = await db.query('SELECT * FROM users WHERE email = $1', [body.email.toLowerCase()]);
     const row = rows[0];
     if (!row || !(await verifyPassword(body.password, row.password_hash)))
       return res.status(401).json({ error: 'Invalid email or password' });
     const user = { id: row.id, email: row.email, name: row.name, role: row.role };
-    return res.json({ token: signToken(user), user });
+    return res.json(await issueTokenPair(db, user, authConfig));
+  }));
+  // Rotating refresh: each use revokes the presented token and issues a new
+  // pair in the same family. Reusing an old token revokes the whole family.
+  app.post('/api/auth/refresh', authLimiter, asyncH(async (req, res) => {
+    const { refreshToken } = z.object({ refreshToken: z.string().min(1) }).parse(req.body);
+    const result = await rotateRefreshToken(db, refreshToken, authConfig);
+    if (!result.ok) {
+      return res.status(401).json({
+        error: result.reason === 'expired' ? 'refresh_token_expired' : 'invalid_refresh_token',
+        message: result.reason === 'reuse'
+          ? 'Refresh token reuse detected — session revoked, please log in again'
+          : 'Refresh token is invalid or expired, please log in again',
+      });
+    }
+    return res.json(result.pair);
+  }));
+  // Logout revokes the token's whole family. Idempotent: unknown or missing
+  // tokens still return 200 so clients can always clear their session.
+  app.post('/api/auth/logout', asyncH(async (req, res) => {
+    const { refreshToken } = z.object({ refreshToken: z.string().min(1).optional() })
+      .parse(req.body ?? {});
+    if (refreshToken) await revokeRefreshToken(db, refreshToken);
+    return res.json({ ok: true });
   }));
   app.get('/api/auth/me', requireAuth, (req, res) => res.json({ user: req.user }));
 
@@ -196,11 +279,56 @@ export function createApp(
       [body.name, body.city, body.address]);
     res.status(201).json({ venue: rows[0] });
   }));
-  app.get('/api/events', asyncH(async (_req, res) => {
+  // Paginated, searchable event catalogue. Response keeps the original
+  // { events: [...] } shape (Flutter reads ['events']) and adds pagination.
+  const eventsQuery = z.object({
+    q: z.string().trim().max(100).optional(),
+    city: z.string().trim().max(100).optional(),
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(50).default(12),
+    sort: z.enum(['starts_at_asc', 'starts_at_desc', 'price_asc', 'price_desc'])
+      .default('starts_at_asc'),
+  });
+  app.get('/api/events', asyncH(async (req, res) => {
+    const { q, city, page, limit, sort } = eventsQuery.parse(req.query);
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (q) {
+      // Escape LIKE wildcards so a literal % or _ in the search stays literal.
+      const pattern = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      params.push(pattern);
+      const p = `$${params.length}`;
+      where.push(
+        // Backslash is LIKE's default escape character in PostgreSQL.
+        `(e.title ILIKE ${p} OR e.description ILIKE ${p}
+          OR v.name ILIKE ${p} OR v.city ILIKE ${p})`);
+    }
+    if (city) {
+      params.push(city);
+      where.push(`LOWER(v.city) = LOWER($${params.length})`);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const orderBy = {
+      starts_at_asc: 'e.starts_at ASC, e.id ASC',
+      starts_at_desc: 'e.starts_at DESC, e.id ASC',
+      price_asc: 'e.price_cents ASC, e.starts_at ASC, e.id ASC',
+      price_desc: 'e.price_cents DESC, e.starts_at ASC, e.id ASC',
+    }[sort];
+    const fromSql = `FROM events e JOIN venues v ON v.id = e.venue_id ${whereSql}`;
+    const total = Number((await db.query(
+      `SELECT COUNT(*)::int AS total ${fromSql}`, params)).rows[0].total ?? 0);
     const { rows } = await db.query(
-      `SELECT e.*, v.name AS venue_name, v.city AS venue_city
-       FROM events e JOIN venues v ON v.id = e.venue_id ORDER BY e.starts_at`);
-    res.json({ events: rows });
+      `SELECT e.*, v.name AS venue_name, v.city AS venue_city ${fromSql}
+       ORDER BY ${orderBy} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, (page - 1) * limit]);
+    const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
+    return res.json({
+      events: rows,
+      pagination: {
+        page, limit, total, totalPages,
+        hasNext: page < totalPages, hasPrev: page > 1,
+      },
+    });
   }));
   app.post('/api/events', requireAuth, requireAdmin, asyncH(async (req, res) => {
     const body = z.object({

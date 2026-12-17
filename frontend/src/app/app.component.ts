@@ -100,7 +100,7 @@ export class AppComponent {
     return name.split(/\s+/).map((p) => p[0]).slice(0, 2).join('').toUpperCase();
   }
   async logout() {
-    this.api.logout();
+    await this.api.logout();
     this.toast.info('You have been logged out.');
     await this.router.navigateByUrl('/');
   }

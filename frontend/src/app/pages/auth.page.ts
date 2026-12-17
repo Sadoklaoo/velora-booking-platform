@@ -107,8 +107,9 @@ export class AuthPage {
         : await this.api.register(this.name, this.email, this.password);
       this.toast.success(`Welcome${this.mode === 'login' ? ' back' : ''}, ${user.name.split(' ')[0]}.`);
       await this.router.navigateByUrl('/');
-    } catch (e) {
+    } catch (e: any) {
       this.error.set(errMsg(e));
+      if (e?.status === 429) this.toast.error(errMsg(e));
     } finally {
       this.submitting.set(false);
     }

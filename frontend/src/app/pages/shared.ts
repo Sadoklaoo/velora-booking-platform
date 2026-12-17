@@ -1,7 +1,14 @@
 /** Shared formatting helpers for the Velora pages. */
 
-export const errMsg = (e: any): string =>
-  e?.error?.error || e?.message || 'Something went wrong';
+export const errMsg = (e: any): string => {
+  if (e?.status === 429) {
+    return 'Too many attempts — please wait a moment and try again.';
+  }
+  // Backend error codes that should not be shown raw to users.
+  const code = e?.error?.error;
+  if (code === 'token_expired') return 'Your session expired — please log in again.';
+  return e?.error?.message || code || e?.message || 'Something went wrong';
+};
 
 export const formatPrice = (cents: number): string =>
   cents ? `€${(cents / 100).toFixed(2)}` : 'Free';
