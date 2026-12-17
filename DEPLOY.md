@@ -35,29 +35,27 @@ to `main` before step 2.
    CORS, simulated payments) is already set by the blueprint.
 5. **Apply / Create** and wait for the first deploy (a few minutes).
    The service is live when the deploy shows **Live** and
-   `https://velora-api.onrender.com/health` returns `{"status":"ok",…}`.
+   `https://velora-api-soqr.onrender.com/health` returns `{"status":"ok",…}`.
    First boot seeds the demo accounts automatically
    (`demo@example.com` / `Demo123!`, `admin@example.com` / `Admin123!`).
 6. Copy the service URL from the top of the Render service page
-   (expected: `https://velora-api.onrender.com`; if the name was taken
-   Render adds a suffix — that URL is the real one).
+   (actual deployed URL: `https://velora-api-soqr.onrender.com` —
+   Render added the `-soqr` suffix).
 
-## 3. Frontend — point Vercel at the real API
+## 3. Frontend — point Vercel at the real API ✅ done 2026-12-17
 
-Send Muse the Render URL from step 2.6. Muse will:
+1. `frontend/src/environments/environment.prod.ts` `apiBase` =
+   `https://velora-api-soqr.onrender.com`.
+2. Repo-root `vercel.json` builds production (`build:prod`, real API;
+   output `frontend/dist/booking-platform-web/browser`) and the Vercel
+   project `velora-demo` was redeployed, so
+   https://velora-demo-iota.vercel.app talks to the real Render API +
+   Neon database, Socket.io included.
+3. Verified end-to-end: health, events, demo login, seat map, CORS and
+   Socket.io handshake.
 
-1. Put it in `frontend/src/environments/environment.prod.ts`
-   (`apiBase`) if it differs from `https://velora-api.onrender.com`.
-2. Switch the repo-root `vercel.json` from the demo build
-   (`build:demo`, in-browser mock) to the production build
-   (`build:prod`, real API) and redeploy the Vercel project
-   `velora-demo`, so https://velora-demo-iota.vercel.app talks to the
-   real Render API + Neon database, Socket.io included.
-3. Verify end-to-end: events load, demo login works, seat map updates
-   live, a hold + confirm completes.
-
-Until step 3 is done, the live Vercel link keeps serving the labelled
-mock demo — nothing breaks in between.
+Redeploying the frontend later: `vercel --prod` from the repo root, or
+connect the repo to the Vercel project for git-based deploys.
 
 ## Free-tier notes (expected behaviour, not bugs)
 

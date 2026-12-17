@@ -9,10 +9,12 @@ Built as a portfolio project: Node.js/TypeScript API, Angular web app
 with multi-seat selection and order summary), Flutter mobile client
 skeleton, PostgreSQL, Socket.io, Docker, CI.
 
-**▶ Live demo: https://velora-demo-iota.vercel.app** — the Angular app with
-simulated in-browser data (no backend, no real bookings/payments; see
-[Live demo](#live-demo-simulated-data) below). Log in with
-`demo@example.com` / `Demo123!` or any email & password.
+**▶ Live: https://velora-demo-iota.vercel.app** — the Angular app talking
+to the real API on Render (https://velora-api-soqr.onrender.com) backed by
+Neon Postgres, Socket.io seat updates included. Payments are simulated.
+Log in with `demo@example.com` / `Demo123!`. Note: the free API sleeps
+after 15 idle minutes, so the first load can take ~1 minute to wake
+(the UI shows a "Waking up the server…" banner).
 
 ## Architecture
 
@@ -125,10 +127,9 @@ For local dev against a real PostgreSQL instead: copy `.env.example` to
 | Admin | `admin@example.com` | `Admin123!` |
 | User | `demo@example.com` | `Demo123!` |
 
-## Live demo (simulated data)
+## Mock demo build (simulated data, optional)
 
-**https://velora-demo-iota.vercel.app** — a public, no-backend build of the
-Angular app, deployed on Vercel (project `velora-demo`). It is clearly
+A no-backend build of the Angular app also exists (`build:demo`). It is clearly
 labelled "Demo mode" in the UI: **all data is simulated, there are no real
 bookings or payments, and state resets on page reload.**
 
@@ -157,11 +158,10 @@ Build & redeploy:
 cd frontend && npm run build:demo   # -> dist/booking-platform-web-demo/browser
 ```
 
-The repo-root `vercel.json` builds exactly that (`npm install` +
-`npm run build:demo` in `frontend/`, SPA rewrites to `index.html`), so
+The repo-root `vercel.json` builds the production app (`npm install` +
+`npm run build:prod` in `frontend/`, SPA rewrites to `index.html`), so
 connecting this repo to the Vercel project — or running `vercel --prod` from
-the repo root — redeploys the demo. The current deployment was uploaded as
-source files via the Vercel API and built by Vercel from that config.
+the repo root — redeploys the live frontend against the real API.
 
 ## Deployment (free tier: Vercel + Render + Neon)
 
@@ -170,7 +170,7 @@ The full stack runs free, no card required:
 | Piece | Host | Notes |
 |---|---|---|
 | Angular frontend | **Vercel** | https://velora-demo-iota.vercel.app — production build (`npm run build:prod`) talks to the real API; the labelled mock demo build (`build:demo`) remains available |
-| Node/TypeScript API + Socket.io | **Render** free Docker web service (`render.yaml` Blueprint, Frankfurt) | https://velora-api.onrender.com — `/health`, `/api/docs` |
+| Node/TypeScript API + Socket.io | **Render** free Docker web service (`render.yaml` Blueprint, Frankfurt) | https://velora-api-soqr.onrender.com — `/health`, `/api/docs` (deployed 2026-12-17) |
 | PostgreSQL | **Neon** free (pooled connection, `sslmode=require`) | 1 GB, no expiry; deliberately not Render's free Postgres, which expires after 30 days |
 
 Step-by-step setup (Neon project → Render Blueprint → paste the pooled
@@ -356,7 +356,7 @@ booked seats update in real time for everyone viewing the slot via Socket.io:
 - [x] Stripe test-mode checkout + webhook confirmation
 - [x] Seat holds with TTL for the simulated flow (Stripe holds expire with the 30-minute Checkout Session)
 - [x] Flutter seat map with live updates
-- [x] Publish web demo — https://velora-demo-iota.vercel.app (simulated in-browser data)
+- [x] Publish web demo — https://velora-demo-iota.vercel.app (now live against the real Render API + Neon Postgres)
 - [x] Refresh tokens, rate limiting, pagination/search for events
 - [ ] Deploy: API + Postgres on a PaaS (the web demo above runs without a backend)
 
