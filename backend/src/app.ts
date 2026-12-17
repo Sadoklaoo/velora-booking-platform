@@ -11,9 +11,13 @@ import {
   type AuthConfigOverrides,
 } from './auth';
 import type { DbPool } from './db';
+import {
+  resolveSeatHoldConfig, type SeatHoldConfig, type SeatHoldConfigOverrides,
+} from './holds';
 import { openApiSpec } from './openapi';
 import {
   createCheckoutSession, createPaymentIntent, resolvePaymentConfig, verifyStripeWebhook,
+  STRIPE_CHECKOUT_TTL_SECONDS,
   type PaymentConfig, type PaymentConfigOverrides,
 } from './payments';
 
@@ -39,7 +43,20 @@ export interface AppOptions {
   auth?: AuthConfigOverrides;
   /** Rate limits — tests inject a low auth limit to observe 429s. */
   rateLimit?: RateLimitOptions;
+  /** Seat-hold TTL / sweep interval — tests inject a short TTL here. */
+  holds?: SeatHoldConfigOverrides;
 }
+
+/** Scope for lazy hold expiry; omit for a full sweep of every expired hold. */
+export interface HoldExpiryScope {
+  seatId?: string;
+  slotId?: string;
+  eventId?: string;
+  userId?: string;
+  reservationId?: string;
+}
+
+export interface ExpiredHold { reservation: any; seat: any }
 
 function positiveInt(value: string | undefined, fallback: number): number {
   const n = Number(value);
@@ -49,10 +66,20 @@ function positiveInt(value: string | undefined, fallback: number): number {
 export function createApp(
   db: DbPool,
   options: AppOptions = {},
-): { app: express.Express; server: HttpServer; io: SocketServer } {
+): {
+  app: express.Express; server: HttpServer; io: SocketServer;
+  holdConfig: SeatHoldConfig;
+  /** Expire every overdue pending_payment hold (frees seats, broadcasts).
+   *  The background sweeper calls this on an interval; tests call it
+   *  directly. No timer is started here — see startSeatHoldSweeper. */
+  sweepExpiredHolds: (now?: Date) => Promise<ExpiredHold[]>;
+} {
   // Throws at startup if PAYMENT_PROVIDER=stripe but the key is missing/live.
   const payments: PaymentConfig = resolvePaymentConfig(process.env, options.payments);
   const authConfig = resolveAuthConfig(process.env, options.auth);
+  // Throws at startup on an out-of-range SEAT_HOLD_TTL_MINUTES (1-60) or
+  // SEAT_HOLD_SWEEP_SECONDS — see holds.ts.
+  const holdConfig = resolveSeatHoldConfig(process.env, options.holds);
   const app = express();
   // Behind a reverse proxy (one hop), set TRUST_PROXY=1 so rate limiting
   // keys on the real client IP from X-Forwarded-For instead of the proxy's.
@@ -106,6 +133,63 @@ export function createApp(
   });
   const emitSeat = (slotId: string, seat: unknown) => io.to(`slot:${slotId}`).emit('seat:updated', seat);
 
+  // ---- Seat-hold expiry ---------------------------------------------------
+  // One transition used by lazy expiry (seat map / booking / my bookings /
+  // confirm / cancel) and by the background sweeper, so both behave
+  // identically: pending_payment + expires_at <= now -> cancelled/expired,
+  // seat freed, seat:updated broadcast. The UPDATE ... WHERE
+  // status='pending_payment' AND expires_at <= now predicate makes expiry
+  // race-safe against confirm/cancel/webhook: exactly one transition wins,
+  // and only the winner touches the seat. Holds with expires_at NULL
+  // (legacy pre-hold Stripe rows) never expire here — the webhook owns them.
+  async function expireHolds(
+    scope: HoldExpiryScope = {}, now: Date = new Date(),
+  ): Promise<ExpiredHold[]> {
+    // (No expires_at IS NOT NULL: NULL <= now is never true, so legacy
+    // no-deadline holds are excluded anyway — and pg-mem mishandles the
+    // redundant predicate together with the partial expiry index.)
+    const where = [`r.status = 'pending_payment'`, 'r.expires_at <= $1'];
+    const params: unknown[] = [now.toISOString()];
+    const scoped: Array<[string | undefined, string]> = [
+      [scope.seatId, 'r.seat_id'], [scope.slotId, 'se.slot_id'],
+      [scope.eventId, 's.event_id'], [scope.userId, 'r.user_id'],
+      [scope.reservationId, 'r.id'],
+    ];
+    for (const [value, column] of scoped) {
+      if (value) { params.push(value); where.push(`${column} = $${params.length}`); }
+    }
+    const client = await db.connect();
+    const expired: ExpiredHold[] = [];
+    try {
+      await client.query('BEGIN');
+      const candidates = await client.query(
+        `SELECT r.id FROM reservations r
+         JOIN seats se ON se.id = r.seat_id JOIN slots s ON s.id = se.slot_id
+         WHERE ${where.join(' AND ')}`, params);
+      for (const { id } of candidates.rows) {
+        const updated = await client.query(
+          `UPDATE reservations SET status = 'cancelled', payment_status = 'expired'
+           WHERE id = $1 AND status = 'pending_payment'
+             AND expires_at <= $2 RETURNING *`,
+          [id, now.toISOString()]);
+        if (!updated.rows.length) continue; // confirm/cancel/webhook won the race
+        const seat = (await client.query(
+          `UPDATE seats SET status = 'available' WHERE id = $1 AND status = 'booked'
+           RETURNING id, slot_id, label, status`,
+          [updated.rows[0].seat_id])).rows[0]
+          ?? (await client.query(
+            'SELECT id, slot_id, label, status FROM seats WHERE id = $1',
+            [updated.rows[0].seat_id])).rows[0];
+        expired.push({ reservation: updated.rows[0], seat });
+      }
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK').catch(() => undefined); throw e; }
+    finally { client.release(); }
+    for (const { seat } of expired) if (seat) emitSeat(seat.slot_id, seat);
+    return expired;
+  }
+  const sweepExpiredHolds = (now: Date = new Date()) => expireHolds({}, now);
+
   // ---- Stripe webhook: the ONLY place a pending_payment hold is resolved --
   // Idempotent by construction: every transition is
   // UPDATE ... WHERE status = 'pending_payment', so duplicate deliveries
@@ -156,9 +240,12 @@ export function createApp(
         const found = await findReservation(client);
         if (!found) { await client.query('ROLLBACK'); return; }
         const paymentIntentId = typeof object.payment_intent === 'string' ? object.payment_intent : null;
+        // Pending-only transition: a hold already cancelled by expiry (or
+        // manually) is NOT resurrected by a late webhook — that payment
+        // would need a manual refund (see README, seat holds).
         const updated = await client.query(
           `UPDATE reservations
-             SET status = 'confirmed', payment_status = 'paid',
+             SET status = 'confirmed', payment_status = 'paid', expires_at = NULL,
                  stripe_payment_intent_id = COALESCE($2, stripe_payment_intent_id)
            WHERE id = $1 AND status = 'pending_payment' RETURNING *`,
           [found.id, paymentIntentId]);
@@ -346,6 +433,7 @@ export function createApp(
       `SELECT e.*, v.name AS venue_name, v.city AS venue_city FROM events e
        JOIN venues v ON v.id = e.venue_id WHERE e.id = $1`, [req.params.id]);
     if (!ev.rows.length) return res.status(404).json({ error: 'Event not found' });
+    await expireHolds({ eventId: req.params.id }); // lazy expiry: honest seat counts
     const slots = await db.query(
       'SELECT * FROM slots WHERE event_id = $1 ORDER BY starts_at', [req.params.id]);
     const withCounts = [];
@@ -382,6 +470,7 @@ export function createApp(
   }));
   app.get('/api/slots/:id/seats', asyncH(async (req, res) => {
     if (!uuid.safeParse(req.params.id).success) return res.status(400).json({ error: 'Invalid slot id' });
+    await expireHolds({ slotId: req.params.id }); // lazy expiry before rendering the map
     const { rows } = await db.query(
       'SELECT id, slot_id, label, status FROM seats WHERE slot_id = $1', [req.params.id]);
     // Natural sort so A2 comes before A10 (plain ORDER BY label is lexicographic).
@@ -390,8 +479,14 @@ export function createApp(
   }));
 
   // ---- Reservations: the concurrency-safe core --------------------------
+  // Paid seats are HELD first (pending_payment + expires_at), never
+  // confirmed instantly: simulated holds are confirmed by the owner via
+  // POST /api/reservations/:id/confirm within SEAT_HOLD_TTL_MINUTES,
+  // Stripe holds by the signed webhook within the 30-minute Checkout
+  // Session. Free events confirm immediately. See holds.ts.
   app.post('/api/reservations', requireAuth, asyncH(async (req, res) => {
     const { seatId } = z.object({ seatId: uuid }).parse(req.body);
+    await expireHolds({ seatId }); // an overdue hold must not block rebooking
     const client = await db.connect();
     let seat: any; let reservation: any; let priceCents = 0; let eventTitle = '';
     try {
@@ -418,30 +513,33 @@ export function createApp(
       priceCents = price.rows[0]?.price_cents ?? 0;
       eventTitle = price.rows[0]?.title ?? 'Event ticket';
 
-      if (payments.provider === 'stripe' && priceCents > 0) {
-        // Hold first, charge second: reservation is pending_payment until the
-        // signed webhook confirms it. Free events skip Stripe entirely.
-        reservation = (await client.query(
-          `INSERT INTO reservations
-             (user_id, seat_id, status, payment_status, amount_cents, currency)
-           VALUES ($1,$2,'pending_payment','requires_payment',$3,$4) RETURNING *`,
-          [req.user!.id, seatId, priceCents, payments.currency])).rows[0];
-      } else if (priceCents === 0) {
+      if (priceCents === 0) {
+        // Free events confirm immediately — no hold, no checkout.
         reservation = (await client.query(
           `INSERT INTO reservations
              (user_id, seat_id, status, payment_status, amount_cents, currency)
            VALUES ($1,$2,'confirmed','free',0,$3) RETURNING *`,
           [req.user!.id, seatId, payments.currency])).rows[0];
-      } else {
-        const payment = await createPaymentIntent(priceCents, payments);
+      } else if (payments.provider === 'stripe') {
+        // Hold first, charge second: pending_payment until the signed
+        // webhook confirms it. expires_at is aligned to the Checkout
+        // Session expiry (refined to the exact session value below).
+        const expiresAt = new Date(Date.now() + STRIPE_CHECKOUT_TTL_SECONDS * 1000);
         reservation = (await client.query(
           `INSERT INTO reservations
-             (user_id, seat_id, status, payment_status, amount_cents, currency)
-           VALUES ($1,$2,'confirmed',$3,$4,$5) RETURNING *`,
-          [req.user!.id, seatId, payment.status, priceCents, payments.currency])).rows[0];
-        await client.query('COMMIT');
-        emitSeat(seat.slot_id, seat);
-        return res.status(201).json({ reservation, seat, payment });
+             (user_id, seat_id, status, payment_status, amount_cents, currency, expires_at)
+           VALUES ($1,$2,'pending_payment','requires_payment',$3,$4,$5) RETURNING *`,
+          [req.user!.id, seatId, priceCents, payments.currency, expiresAt.toISOString()])).rows[0];
+      } else {
+        // Simulated hold: pending until the owner confirms within the TTL.
+        // 'simulated_pending' (vs Stripe's 'requires_payment') is what makes
+        // the confirm endpoint safe: it only ever confirms simulated holds.
+        const expiresAt = new Date(Date.now() + holdConfig.ttlSeconds * 1000);
+        reservation = (await client.query(
+          `INSERT INTO reservations
+             (user_id, seat_id, status, payment_status, amount_cents, currency, expires_at)
+           VALUES ($1,$2,'pending_payment','simulated_pending',$3,$4,$5) RETURNING *`,
+          [req.user!.id, seatId, priceCents, payments.currency, expiresAt.toISOString()])).rows[0];
       }
       await client.query('COMMIT');
     } catch (e: any) {
@@ -453,10 +551,23 @@ export function createApp(
     emitSeat(seat.slot_id, seat);
 
     if (reservation.status !== 'pending_payment') {
-      // Free event: confirmed immediately, no checkout.
+      // Free event: confirmed immediately, no checkout, no hold.
       return res.status(201).json({
-        reservation, seat,
+        reservation, seat, holdTtlSeconds: null,
         payment: { provider: payments.provider, status: 'free', amountCents: 0, currency: payments.currency },
+      });
+    }
+    if (reservation.payment_status === 'simulated_pending') {
+      // Simulated hold: client counts down to reservation.expires_at and
+      // confirms via POST /api/reservations/:id/confirm (or releases via
+      // DELETE). holdTtlSeconds is the configured TTL; expires_at is the
+      // authoritative deadline.
+      return res.status(201).json({
+        reservation, seat, holdTtlSeconds: holdConfig.ttlSeconds,
+        payment: {
+          provider: 'simulated', status: 'simulated_pending',
+          amountCents: priceCents, currency: payments.currency,
+        },
       });
     }
 
@@ -473,12 +584,12 @@ export function createApp(
         amountCents: priceCents,
       });
       const stored = await db.query(
-        `UPDATE reservations SET stripe_checkout_session_id = $2
+        `UPDATE reservations SET stripe_checkout_session_id = $2, expires_at = $3
          WHERE id = $1 AND status = 'pending_payment' RETURNING *`,
-        [reservation.id, session.id]);
+        [reservation.id, session.id, session.expiresAt]);
       if (stored.rows.length) reservation = stored.rows[0];
       return res.status(201).json({
-        reservation, seat,
+        reservation, seat, holdTtlSeconds: STRIPE_CHECKOUT_TTL_SECONDS,
         payment: {
           provider: 'stripe', status: 'requires_payment', amountCents: priceCents,
           currency: payments.currency, checkoutUrl: session.checkoutUrl,
@@ -505,7 +616,69 @@ export function createApp(
       return res.status(502).json({ error: 'Payment provider unavailable — seat released, please try again' });
     }
   }));
+  // Confirm a SIMULATED hold (the "pay now" step of the simulated flow).
+  // Stripe holds are refused: only the signed webhook may mark them paid.
+  // Idempotent for an already-confirmed own reservation.
+  app.post('/api/reservations/:id/confirm', requireAuth, asyncH(async (req, res) => {
+    if (!uuid.safeParse(req.params.id).success) return res.status(400).json({ error: 'Invalid reservation id' });
+    const findOwn = async () => (await db.query(
+      'SELECT * FROM reservations WHERE id = $1 AND user_id = $2',
+      [req.params.id, req.user!.id])).rows[0];
+    const seatOf = async (seatId: string) => (await db.query(
+      'SELECT id, slot_id, label, status FROM seats WHERE id = $1', [seatId])).rows[0];
+    const expiredReply = () => res.status(410).json({
+      error: 'Seat hold has expired — the seat has been released', code: 'hold_expired',
+    });
+
+    let reservation = await findOwn();
+    if (!reservation) return res.status(404).json({ error: 'Reservation not found' });
+    if (reservation.status === 'confirmed') {
+      return res.json({ reservation, seat: await seatOf(reservation.seat_id) });
+    }
+    if (reservation.status === 'cancelled') {
+      return reservation.payment_status === 'expired'
+        ? expiredReply()
+        : res.status(409).json({ error: 'Reservation is cancelled', code: 'reservation_cancelled' });
+    }
+    // pending_payment: lazy expiry first (frees the seat + broadcasts).
+    if (reservation.expires_at && new Date(reservation.expires_at).getTime() <= Date.now()) {
+      await expireHolds({ reservationId: reservation.id });
+      reservation = await findOwn();
+      if (reservation?.status === 'confirmed') { // webhook/confirm won the race
+        return res.json({ reservation, seat: await seatOf(reservation.seat_id) });
+      }
+      return expiredReply();
+    }
+    if (reservation.payment_status !== 'simulated_pending') {
+      return res.status(409).json({
+        error: 'This reservation is awaiting Stripe payment and can only be confirmed by the Stripe webhook',
+        code: 'stripe_payment_required',
+      });
+    }
+    // Atomic confirm: the status + payment_status + deadline predicates make
+    // confirm vs expiry/cancel exactly-one-winner.
+    const now = new Date();
+    const updated = await db.query(
+      `UPDATE reservations
+         SET status = 'confirmed', payment_status = 'simulated_paid', expires_at = NULL
+       WHERE id = $1 AND user_id = $2 AND status = 'pending_payment'
+         AND payment_status = 'simulated_pending'
+         AND (expires_at IS NULL OR expires_at > $3) RETURNING *`,
+      [reservation.id, req.user!.id, now.toISOString()]);
+    if (!updated.rows.length) {
+      const after = await findOwn();
+      if (after?.status === 'confirmed') {
+        return res.json({ reservation: after, seat: await seatOf(after.seat_id) });
+      }
+      if (after?.payment_status === 'expired') return expiredReply();
+      return res.status(409).json({ error: 'Reservation is cancelled', code: 'reservation_cancelled' });
+    }
+    const seat = await seatOf(updated.rows[0].seat_id);
+    if (seat) emitSeat(seat.slot_id, seat); // seat stays booked, now confirmed
+    return res.json({ reservation: updated.rows[0], seat });
+  }));
   app.get('/api/reservations/me', requireAuth, asyncH(async (req, res) => {
+    await expireHolds({ userId: req.user!.id }); // lazy expiry: no stale "held" rows
     const { rows } = await db.query(
       `SELECT r.*, se.label AS seat_label, se.slot_id, e.title AS event_title, e.starts_at, v.name AS venue_name
        FROM reservations r JOIN seats se ON se.id = r.seat_id
@@ -516,16 +689,23 @@ export function createApp(
   }));
   app.delete('/api/reservations/:id', requireAuth, asyncH(async (req, res) => {
     if (!uuid.safeParse(req.params.id).success) return res.status(400).json({ error: 'Invalid reservation id' });
+    await expireHolds({ reservationId: req.params.id }); // overdue hold -> already released (404 below)
     const client = await db.connect();
     try {
       await client.query('BEGIN');
       // Confirmed bookings and unpaid pending_payment holds can both be
-      // cancelled by their owner; either way the seat goes back on sale.
+      // cancelled by their owner ("Release hold"); either way the seat goes
+      // back on sale. Cancelling a hold marks payment_status='cancelled' so
+      // it no longer reads as awaiting payment; cancelling a confirmed
+      // booking keeps its payment_status (paid/simulated_paid/free).
       // (If a Stripe session for a cancelled hold is somehow paid later, the
       // webhook only transitions pending_payment rows, so it cannot
       // resurrect the booking — that payment would need a manual refund.)
       const cancelled = await client.query(
-        `UPDATE reservations SET status = 'cancelled'
+        `UPDATE reservations
+           SET status = 'cancelled', expires_at = NULL,
+               payment_status = CASE WHEN status = 'pending_payment'
+                                     THEN 'cancelled' ELSE payment_status END
          WHERE id = $1 AND user_id = $2 AND status IN ('confirmed','pending_payment') RETURNING *`,
         [req.params.id, req.user!.id]);
       if (!cancelled.rows.length) {
@@ -536,7 +716,7 @@ export function createApp(
         `UPDATE seats SET status = 'available' WHERE id = $1 RETURNING id, slot_id, label, status`,
         [cancelled.rows[0].seat_id])).rows[0];
       await client.query('COMMIT');
-      emitSeat(seat.slot_id, seat);
+      if (seat) emitSeat(seat.slot_id, seat);
       return res.json({ reservation: cancelled.rows[0], seat });
     } catch (e) { await client.query('ROLLBACK').catch(() => undefined); throw e; }
     finally { client.release(); }
@@ -564,5 +744,23 @@ export function createApp(
     return res.status(500).json({ error: 'Internal server error' });
   });
 
-  return { app, server, io };
+  return { app, server, io, holdConfig, sweepExpiredHolds };
+}
+
+/**
+ * Start the background seat-hold sweeper. Called ONLY from the server
+ * entrypoint (src/index.ts) — createApp itself starts no timers, so tests
+ * never leak intervals. The timer is unref'd (never keeps the process
+ * alive on its own) and sweep errors are logged, not fatal: lazy expiry
+ * still enforces deadlines on the next read/booking attempt.
+ */
+export function startSeatHoldSweeper(
+  sweep: (now?: Date) => Promise<unknown>,
+  sweepSeconds: number,
+): NodeJS.Timeout {
+  const timer = setInterval(() => {
+    sweep().catch((e) => console.error('Seat-hold sweep failed:', e));
+  }, sweepSeconds * 1000);
+  timer.unref();
+  return timer;
 }

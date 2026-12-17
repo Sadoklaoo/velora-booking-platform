@@ -5,6 +5,7 @@ import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiService } from '../services/api.service';
 import { ToastService } from '../services/toast.service';
 import { errMsg } from './shared';
+import { environment } from '../../environments/environment';
 
 @Component({
   selector: 'app-auth', standalone: true, imports: [CommonModule, FormsModule, RouterLink],
@@ -76,11 +77,18 @@ import { errMsg } from './shared';
               Fill admin
             </button>
           </div>
+          @if (demoMode) {
+            <p class="demo-note">
+              Demo mode: simulated data only, resets on reload. Use the demo
+              accounts above — or log in with any email and password.
+            </p>
+          }
         </div>
       </div>
     </section>`,
 })
 export class AuthPage {
+  demoMode = environment.demo;
   private api = inject(ApiService);
   private toast = inject(ToastService);
   private router = inject(Router);

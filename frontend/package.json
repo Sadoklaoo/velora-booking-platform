@@ -5,7 +5,8 @@
   "scripts": {
     "start": "ng serve --port 4200",
     "build": "ng build",
-    "typecheck": "tsc --noEmit -p tsconfig.app.json"
+    "typecheck": "tsc --noEmit -p tsconfig.app.json",
+    "build:demo": "ng build --configuration demo"
   },
   "dependencies": {
     "@angular/common": "^19.0.0",

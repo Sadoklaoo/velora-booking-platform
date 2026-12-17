@@ -3,11 +3,24 @@ import { Component, inject } from '@angular/core';
 import { Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { ApiService } from './services/api.service';
 import { ToastService } from './services/toast.service';
+import { environment } from '../environments/environment';
 
 @Component({
   selector: 'app-root', standalone: true,
   imports: [CommonModule, RouterLink, RouterLinkActive, RouterOutlet],
   template: `
+    @if (demoMode) {
+      <div class="demo-banner" role="note">
+        <span>
+          <strong>Demo mode</strong> — simulated data, no real bookings or
+          payments. Everything runs in your browser and resets on reload.
+          Log in with <code>demo&#64;example.com</code> / <code>Demo123!</code>
+          (or any email &amp; password).
+        </span>
+        <a href="https://github.com/sadoklaoo/velora-booking-platform"
+           target="_blank" rel="noopener">View source on GitHub</a>
+      </div>
+    }
     <header class="site-header">
       <div class="container">
         <a routerLink="/" class="brand" aria-label="Velora home">
@@ -92,6 +105,7 @@ import { ToastService } from './services/toast.service';
     </div>`,
 })
 export class AppComponent {
+  demoMode = environment.demo;
   api = inject(ApiService);
   toast = inject(ToastService);
   private router = inject(Router);

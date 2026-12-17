@@ -46,7 +46,7 @@ const fakeStripe: StripeLike = {
   },
 };
 
-let db: DbPool; let server: any;
+let db: DbPool; let server: any; let sweepExpiredHolds: (now?: Date) => Promise<any[]>;
 let userToken: string; let paidSeats: any[]; let freeSeats: any[];
 let seatCursor = 0;
 const nextPaidSeat = () => paidSeats[seatCursor++];
@@ -89,6 +89,7 @@ beforeAll(async () => {
     },
   });
   server = created.server;
+  sweepExpiredHolds = created.sweepExpiredHolds;
   await new Promise<void>((r) => server.listen(0, r));
   userToken = (await request(server).post('/api/auth/login')
     .send({ email: 'demo@example.com', password: 'Demo123!' })).body.token;
@@ -125,6 +126,11 @@ describe('stripe checkout booking flow', () => {
     expect(res.body.reservation.stripe_checkout_session_id).toMatch(/^cs_test_fake_/);
     expect(res.body.payment.provider).toBe('stripe');
     expect(res.body.payment.checkoutUrl).toContain('checkout.stripe.com');
+    // Hold deadline aligned to the 30-minute Checkout Session expiry.
+    expect(res.body.holdTtlSeconds).toBe(1800);
+    const expiresInMs = new Date(res.body.reservation.expires_at).getTime() - Date.now();
+    expect(expiresInMs).toBeGreaterThan(29 * 60_000);
+    expect(expiresInMs).toBeLessThanOrEqual(30 * 60_000 + 1000);
     expect(await seatStatus(paidSlotId, seat.id)).toBe('booked'); // held during checkout
 
     const params = createdSessions[createdSessions.length - 1];
@@ -268,5 +274,52 @@ describe('stripe webhook confirmation', () => {
     });
     expect(res.status).toBe(200);
     expect(res.body.received).toBe(true);
+  });
+});
+
+describe('stripe holds vs the simulated confirm endpoint + hold expiry', () => {
+  it('POST /confirm refuses a Stripe pending hold (webhook-only confirmation)', async () => {
+    const seat = nextPaidSeat();
+    const booked = await book(seat.id);
+    const reservation = booked.body.reservation;
+    const res = await request(server)
+      .post(`/api/reservations/${reservation.id}/confirm`)
+      .set('Authorization', `Bearer ${userToken}`).send({});
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('stripe_payment_required');
+    const after = await myReservation(reservation.id);
+    expect(after.status).toBe('pending_payment'); // NOT marked paid
+    expect(after.payment_status).toBe('requires_payment');
+    expect(await seatStatus(paidSlotId, seat.id)).toBe('booked');
+  });
+
+  it('webhook completed after hold expiry does not resurrect the reservation', async () => {
+    const seat = nextPaidSeat();
+    const booked = await book(seat.id);
+    const reservation = booked.body.reservation;
+    // Hold deadline passes with no payment: sweeper cancels + frees seat.
+    await db.query('UPDATE reservations SET expires_at = $2 WHERE id = $1',
+      [reservation.id, new Date(Date.now() - 1000).toISOString()]);
+    const expired = await sweepExpiredHolds();
+    expect(expired.map((e: any) => e.reservation.id)).toContain(reservation.id);
+    expect(await seatStatus(paidSlotId, seat.id)).toBe('available');
+
+    // A late paid webhook must not resurrect the cancelled reservation.
+    const res = await signedWebhook({
+      id: 'evt_test_completed_after_expiry', type: 'checkout.session.completed',
+      data: { object: {
+        id: reservation.stripe_checkout_session_id, payment_status: 'paid',
+        payment_intent: 'pi_test_fake_late',
+        metadata: { reservation_id: reservation.id, seat_id: seat.id },
+      } },
+    });
+    expect(res.status).toBe(200);
+    const after = await myReservation(reservation.id);
+    expect(after.status).toBe('cancelled');
+    expect(after.payment_status).toBe('expired');
+    expect(await seatStatus(paidSlotId, seat.id)).toBe('available');
+    const rebooked = await book(seat.id);
+    expect(rebooked.status).toBe(201);
+    expect(rebooked.body.reservation.status).toBe('pending_payment');
   });
 });

@@ -3,6 +3,7 @@ import { Injectable, inject, signal } from '@angular/core';
 import { Router } from '@angular/router';
 import { io, type Socket } from 'socket.io-client';
 import { firstValueFrom } from 'rxjs';
+import { environment } from '../../environments/environment';
 
 /** API base — point this at the deployed backend in production. */
 export const API_BASE = 'http://localhost:3000';
@@ -26,11 +27,27 @@ export interface Reservation {
   id: string; status: string; seat_label: string; event_title: string;
   starts_at: string; venue_name: string; payment_status: string;
   amount_cents?: number | null; currency?: string | null;
+  seat_id?: string;
+  /**
+   * Seat-hold deadline (ISO) while status is 'pending_payment': simulated
+   * holds (payment_status 'simulated_pending') must be confirmed by then,
+   * Stripe holds ('requires_payment') align with the Checkout Session.
+   * Null once confirmed / for free events.
+   */
+  expires_at?: string | null;
 }
 export interface Payment {
   provider: string; status: string; amountCents: number; currency?: string;
   /** Present only with Stripe: redirect the browser here to pay. */
   checkoutUrl?: string; checkoutSessionId?: string;
+}
+export interface BookResponse {
+  reservation: Reservation;
+  seat: Seat;
+  payment: Payment;
+  /** Hold TTL in seconds for pending_payment holds; null when confirmed
+   *  immediately (free event). reservation.expires_at is authoritative. */
+  holdTtlSeconds: number | null;
 }
 interface AuthResponse {
   token: string; accessToken: string; refreshToken: string; user: User;
@@ -141,7 +158,13 @@ export class ApiService {
   event(id: string) { return this.get<{ event: EventItem; slots: Slot[] }>(`/api/events/${id}`); }
   seats(slotId: string) { return this.get<{ seats: Seat[] }>(`/api/slots/${slotId}/seats`); }
   book(seatId: string) {
-    return this.post<{ reservation: Reservation; payment: Payment }>('/api/reservations', { seatId });
+    return this.post<BookResponse>('/api/reservations', { seatId });
+  }
+  /** Confirm a simulated seat hold before it expires (409 for Stripe holds,
+   *  410 once the hold has expired). Idempotent if already confirmed. */
+  confirmReservation(id: string) {
+    return this.post<{ reservation: Reservation; seat: Seat }>(
+      `/api/reservations/${id}/confirm`, {});
   }
   myBookings() { return this.get<{ reservations: Reservation[] }>('/api/reservations/me'); }
   cancel(id: string) {
@@ -155,6 +178,16 @@ export class ApiService {
 
   /** Live seat updates: join the slot room, server pushes `seat:updated`. */
   watchSlot(slotId: string, onSeat: (seat: Seat) => void): () => void {
+    if (environment.demo) {
+      // Demo build: simulated visitors feed the same handler (no socket).
+      // Loaded lazily so the mock store stays out of the real bundle.
+      let unsubscribe: (() => void) | null = null;
+      let cancelled = false;
+      void import('../demo/mock-store').then(({ demoStore }) => {
+        if (!cancelled) unsubscribe = demoStore.watchSlot(slotId, onSeat);
+      });
+      return () => { cancelled = true; unsubscribe?.(); };
+    }
     this.socket ??= io(API_BASE, { transports: ['websocket'] });
     this.socket.emit('join-slot', slotId);
     this.socket.on('seat:updated', onSeat);

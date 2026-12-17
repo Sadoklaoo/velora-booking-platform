@@ -103,7 +103,13 @@ describe('reservations — concurrency safety (headline feature)', () => {
     expect(statuses.filter((s) => s === 409)).toHaveLength(9);
     const mine = await request(server).get('/api/reservations/me')
       .set('Authorization', `Bearer ${userToken}`);
-    expect(mine.body.reservations.filter((r: any) => r.seat_id === seat.id && r.status === 'confirmed')).toHaveLength(1);
+    // Paid simulated booking now creates a TTL hold, not an instant
+    // confirmation (roadmap A) — exactly one active hold for the seat.
+    const active = mine.body.reservations.filter(
+      (r: any) => r.seat_id === seat.id && r.status === 'pending_payment');
+    expect(active).toHaveLength(1);
+    expect(active[0].payment_status).toBe('simulated_pending');
+    expect(active[0].expires_at).toBeTruthy();
   });
   it('different seats can be booked in parallel', async () => {
     const results = await Promise.all(seats.slice(1, 6).map((s) =>

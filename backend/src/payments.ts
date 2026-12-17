@@ -131,9 +131,16 @@ export async function createPaymentIntent(
   };
 }
 
+/** Checkout Session lifetime: 30 minutes (Stripe's minimum). The seat
+ *  hold's expires_at is aligned to this so lazy expiry/sweeping and the
+ *  checkout.session.expired webhook agree on the deadline. */
+export const STRIPE_CHECKOUT_TTL_SECONDS = 30 * 60;
+
 export interface CheckoutSessionResult {
   id: string;
   checkoutUrl: string;
+  /** Session expiry (ISO) — store as the reservation's expires_at. */
+  expiresAt: string;
 }
 
 /**
@@ -158,6 +165,7 @@ export async function createCheckoutSession(
     user_id: args.userId,
     seat_id: args.seatId,
   };
+  const expiresAtSeconds = Math.floor(Date.now() / 1000) + STRIPE_CHECKOUT_TTL_SECONDS;
   const session = await getStripeClient(config).checkout.sessions.create({
     mode: 'payment',
     line_items: [{
@@ -172,10 +180,13 @@ export async function createCheckoutSession(
     payment_intent_data: { metadata },
     success_url: `${config.appBaseUrl}/my-bookings?payment=success&session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: `${config.appBaseUrl}/my-bookings?payment=cancelled`,
-    expires_at: Math.floor(Date.now() / 1000) + 30 * 60,
+    expires_at: expiresAtSeconds,
   });
   if (!session.url) throw new Error('Stripe Checkout Session was created without a URL');
-  return { id: session.id, checkoutUrl: session.url };
+  return {
+    id: session.id, checkoutUrl: session.url,
+    expiresAt: new Date(expiresAtSeconds * 1000).toISOString(),
+  };
 }
 
 /** Verify a webhook signature against the RAW request body. Throws on any

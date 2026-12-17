@@ -3,7 +3,12 @@ import { Component, OnDestroy, OnInit, computed, inject, signal } from '@angular
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiService, type EventItem, type Seat, type Slot } from '../services/api.service';
 import { ToastService } from '../services/toast.service';
-import { errMsg, formatPrice } from './shared';
+import { errMsg, formatCountdown, formatPrice, secondsUntil } from './shared';
+
+interface SeatHold {
+  reservationId: string; seatId: string; seatLabel: string;
+  expiresAt: string; amountCents: number;
+}
 
 @Component({
   selector: 'app-event-detail', standalone: true, imports: [CommonModule, RouterLink],
@@ -83,7 +88,7 @@ import { errMsg, formatPrice } from './shared';
             <div class="legend">
               <span class="legend-item"><span class="legend-swatch available"></span> Available</span>
               <span class="legend-item"><span class="legend-swatch selected"></span> Your selection</span>
-              <span class="legend-item"><span class="legend-swatch booked"></span> Booked</span>
+              <span class="legend-item"><span class="legend-swatch booked"></span> Booked / held</span>
               <span class="legend-item"><span class="live-dot"></span> {{ availableCount() }} seats remaining</span>
             </div>
           </div>
@@ -112,8 +117,9 @@ import { errMsg, formatPrice } from './shared';
               <div class="summary-line"><span>Booking fee</span><span>Included</span></div>
             } @else {
               <p class="summary-empty">
-                Select one or more seats on the map. Your selection is only
-                confirmed at checkout — seats are first come, first served.
+                Select one or more seats on the map. Paid seats are held for
+                you at checkout while you confirm payment — seats are first
+                come, first served.
               </p>
             }
 
@@ -122,11 +128,37 @@ import { errMsg, formatPrice } from './shared';
               <span class="amount">{{ price(totalCents()) }}</span>
             </div>
 
+            @if (holds().length) {
+              <div class="hold-panel" role="status">
+                <p class="hold-title"><span class="live-dot"></span> Held for you — confirm to complete</p>
+                @for (hold of holds(); track hold.reservationId) {
+                  <div class="hold-row">
+                    <span class="hold-seat">Seat {{ hold.seatLabel }} · {{ price(hold.amountCents) }}</span>
+                    <span class="hold-countdown" [class.urgent]="secondsLeft(hold) <= 30">{{ countdown(hold) }}</span>
+                  </div>
+                  <div class="hold-actions">
+                    <button class="btn btn-primary" [disabled]="holdBusy() === hold.reservationId"
+                            (click)="confirmHold(hold)">
+                      @if (holdBusy() === hold.reservationId) { <span class="spinner"></span> Working… }
+                      @else { Confirm payment (simulated) }
+                    </button>
+                    <button class="btn btn-danger-ghost" [disabled]="holdBusy() === hold.reservationId"
+                            (click)="releaseHold(hold)">Release hold</button>
+                  </div>
+                }
+                <p class="hold-note">
+                  Confirm before the countdown ends or the seat goes back on
+                  sale. Each seat is held and confirmed separately.
+                </p>
+              </div>
+            }
+
             @if (api.user()) {
               <button class="btn btn-primary btn-block"
                       [disabled]="!selectedSeats().length || checkingOut()"
                       (click)="checkout()">
-                @if (checkingOut()) { <span class="spinner"></span> Confirming… }
+                @if (checkingOut()) { <span class="spinner"></span> Holding seats… }
+                @else if (selectedSeats().length && e.price_cents) { Hold seats &amp; continue to payment }
                 @else if (selectedSeats().length) { Confirm booking }
                 @else { Select seats to continue }
               </button>
@@ -163,7 +195,12 @@ export class EventDetailPage implements OnInit, OnDestroy {
   loadingSeats = signal(true);
   checkingOut = signal(false);
   error = signal('');
+  /** Simulated seat holds awaiting confirm, each with its own countdown. */
+  holds = signal<SeatHold[]>([]);
+  holdBusy = signal<string | null>(null);
+  nowMs = signal(Date.now());
   private unwatch: (() => void) | null = null;
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
 
   price = formatPrice;
 
@@ -214,6 +251,11 @@ export class EventDetailPage implements OnInit, OnDestroy {
       setTimeout(() => this.flashing.update((set) => {
         const next = new Set(set); next.delete(updated.id); return next;
       }), 1150);
+      const ownHold = this.holds().find((h) => h.seatId === updated.id);
+      if (updated.status === 'available' && ownHold && this.holdBusy() !== ownHold.reservationId) {
+        this.dropHold(ownHold.reservationId);
+        this.toast.error(`Hold on seat ${ownHold.seatLabel} expired — the seat has been released.`);
+      }
       if (updated.status === 'booked' && this.selected().has(updated.id) && !this.checkingOut()) {
         this.selected.update((set) => { const n = new Set(set); n.delete(updated.id); return n; });
         this.toast.info(`Seat ${updated.label} was just booked by someone else.`);
@@ -236,9 +278,13 @@ export class EventDetailPage implements OnInit, OnDestroy {
     const seats = this.selectedSeats();
     if (!seats.length || this.checkingOut()) return;
     this.checkingOut.set(true);
-    const booked: string[] = [];
+    const booked: string[] = [];   // free events: confirmed immediately
+    const heldNow: SeatHold[] = []; // paid simulated: hold + countdown
     const lost: string[] = [];
     try {
+      // Per-seat booking (unchanged): each seat is claimed atomically on
+      // its own, so a multi-seat selection creates one hold per seat, each
+      // confirmed/released separately before its own deadline.
       for (const seat of seats) {
         try {
           const res = await this.api.book(seat.id);
@@ -250,13 +296,29 @@ export class EventDetailPage implements OnInit, OnDestroy {
             window.location.href = res.payment.checkoutUrl;
             return;
           }
-          booked.push(seat.label);
+          if (res.reservation.status === 'pending_payment' && res.reservation.expires_at) {
+            heldNow.push({
+              reservationId: res.reservation.id, seatId: seat.id,
+              seatLabel: seat.label, expiresAt: res.reservation.expires_at,
+              amountCents: res.reservation.amount_cents ?? this.event()?.price_cents ?? 0,
+            });
+          } else {
+            booked.push(seat.label);
+          }
         } catch (e: any) {
           if (e?.status === 409) lost.push(seat.label);
           else throw e;
         }
       }
       this.selected.set(new Set());
+      if (heldNow.length) {
+        this.holds.update((list) => [...list, ...heldNow]);
+        this.startTicker();
+        const labels = heldNow.map((h) => h.seatLabel).join(', ');
+        this.toast.info(
+          `Seat${heldNow.length > 1 ? 's' : ''} ${labels} held for ` +
+          `${formatCountdown(heldNow[0].expiresAt, Date.now())} — confirm payment to complete your booking.`);
+      }
       if (booked.length) {
         this.toast.success(
           `Booked seat${booked.length > 1 ? 's' : ''} ${booked.join(', ')} — see My bookings.`);
@@ -265,7 +327,8 @@ export class EventDetailPage implements OnInit, OnDestroy {
         this.toast.error(
           `Seat${lost.length > 1 ? 's' : ''} ${lost.join(', ')} ${lost.length > 1 ? 'were' : 'was'} just taken by someone else.`);
       }
-      if (booked.length && !lost.length) {
+      await this.refreshSeats();
+      if (booked.length && !lost.length && !this.holds().length) {
         await this.router.navigateByUrl('/my-bookings');
       }
     } catch (e) {
@@ -275,5 +338,78 @@ export class EventDetailPage implements OnInit, OnDestroy {
     }
   }
 
-  ngOnDestroy() { this.unwatch?.(); }
+  countdown(hold: SeatHold): string { return formatCountdown(hold.expiresAt, this.nowMs()); }
+  secondsLeft(hold: SeatHold): number { return secondsUntil(hold.expiresAt, this.nowMs()); }
+
+  private startTicker() {
+    if (this.tickTimer) return;
+    this.nowMs.set(Date.now());
+    this.tickTimer = setInterval(() => {
+      this.nowMs.set(Date.now());
+      for (const hold of this.holds()) {
+        if (this.secondsLeft(hold) <= 0 && this.holdBusy() !== hold.reservationId) {
+          this.dropHold(hold.reservationId);
+          this.toast.error(`Hold on seat ${hold.seatLabel} expired — the seat has been released.`);
+          void this.refreshSeats(); // server lazy-expires + frees the seat
+        }
+      }
+    }, 1000);
+  }
+
+  private dropHold(reservationId: string) {
+    this.holds.update((list) => list.filter((h) => h.reservationId !== reservationId));
+    if (!this.holds().length && this.tickTimer) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+  }
+
+  private async refreshSeats() {
+    const slotId = this.activeSlotId();
+    if (slotId) this.seats.set((await this.api.seats(slotId)).seats);
+  }
+
+  async confirmHold(hold: SeatHold) {
+    if (this.holdBusy()) return;
+    this.holdBusy.set(hold.reservationId);
+    try {
+      await this.api.confirmReservation(hold.reservationId);
+      this.dropHold(hold.reservationId);
+      this.toast.success(`Seat ${hold.seatLabel} confirmed — see My bookings.`);
+      await this.refreshSeats();
+      if (!this.holds().length) await this.router.navigateByUrl('/my-bookings');
+    } catch (e: any) {
+      if (e?.status === 410) {
+        this.dropHold(hold.reservationId);
+        this.toast.error(`Hold on seat ${hold.seatLabel} expired — the seat has been released.`);
+        await this.refreshSeats();
+      } else {
+        this.toast.error(errMsg(e));
+      }
+    } finally {
+      this.holdBusy.set(null);
+    }
+  }
+
+  async releaseHold(hold: SeatHold) {
+    if (this.holdBusy()) return;
+    this.holdBusy.set(hold.reservationId);
+    try {
+      await this.api.cancel(hold.reservationId);
+      this.dropHold(hold.reservationId);
+      this.toast.info(`Hold on seat ${hold.seatLabel} released — the seat is back on sale.`);
+      await this.refreshSeats();
+    } catch (e: any) {
+      if (e?.status === 404) this.dropHold(hold.reservationId); // already expired/cancelled
+      this.toast.error(errMsg(e));
+      await this.refreshSeats();
+    } finally {
+      this.holdBusy.set(null);
+    }
+  }
+
+  ngOnDestroy() {
+    this.unwatch?.();
+    if (this.tickTimer) clearInterval(this.tickTimer);
+  }
 }

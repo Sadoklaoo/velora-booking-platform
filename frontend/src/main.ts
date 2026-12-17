@@ -1,6 +1,8 @@
 import { bootstrapApplication } from '@angular/platform-browser';
-import { provideHttpClient } from '@angular/common/http';
+import { provideHttpClient, withInterceptors } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
+import { environment } from './environments/environment';
+import { demoInterceptor } from './app/demo/demo.interceptor';
 import { AppComponent } from './app/app.component';
 import { AdminPage } from './app/pages/admin.page';
 import { AuthPage } from './app/pages/auth.page';
@@ -10,7 +12,9 @@ import { MyBookingsPage } from './app/pages/my-bookings.page';
 
 bootstrapApplication(AppComponent, {
   providers: [
-    provideHttpClient(),
+    // Demo build only: route API calls to the in-browser mock store.
+    // Real build: no interceptor, calls go to the API on :3000 as before.
+    provideHttpClient(...(environment.demo ? [withInterceptors([demoInterceptor])] : [])),
     provideRouter([
       { path: '', component: EventsPage },
       { path: 'events/:id', component: EventDetailPage },

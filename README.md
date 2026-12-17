@@ -9,6 +9,11 @@ Built as a portfolio project: Node.js/TypeScript API, Angular web app
 with multi-seat selection and order summary), Flutter mobile client
 skeleton, PostgreSQL, Socket.io, Docker, CI.
 
+**▶ Live demo: https://velora-demo-iota.vercel.app** — the Angular app with
+simulated in-browser data (no backend, no real bookings/payments; see
+[Live demo](#live-demo-simulated-data) below). Log in with
+`demo@example.com` / `Demo123!` or any email & password.
+
 ## Architecture
 
 ```mermaid
@@ -53,7 +58,8 @@ COMMIT;
 ```
 
 Plus a partial unique index as a second line of defence:
-`UNIQUE (seat_id) WHERE status = 'confirmed'` on reservations.
+`UNIQUE (seat_id) WHERE status IN ('confirmed','pending_payment')` on reservations
+(confirmed bookings and unpaid holds alike).
 A test fires **10 parallel bookings at the same seat** and asserts
 exactly one `201` and nine `409`s (see `backend/tests/api.test.ts`).
 On success the server broadcasts `seat:updated` to everyone viewing that
@@ -79,7 +85,10 @@ slot's seat map, so other screens grey the seat out instantly.
 - Browse venues & events with **search, city filter, sorting and pagination**, event detail with time slots and live seat counts
 - Interactive seat map with **real-time updates** over WebSockets
 - Book / cancel seats; cancellation frees the seat and broadcasts it
-- My bookings page
+- **Seat holds with TTL**: paid seats are held (`pending_payment`) before
+  confirmation — simulated holds get a countdown + confirm/release step,
+  Stripe holds expire with the Checkout Session (see below)
+- My bookings page (held bookings show the countdown and confirm/release)
 - Admin: create venue + event + slot with generated seat map (rows × seats)
 - Simulated checkout by default (no keys); optional **Stripe Checkout in test mode** — seat held as `pending_payment`, signed webhook confirms or releases it
 - **Rate limiting** (strict on auth routes; health + Stripe webhook exempt), health endpoint, central error handling, input validation everywhere
@@ -115,6 +124,44 @@ For local dev against a real PostgreSQL instead: copy `.env.example` to
 |---|---|---|
 | Admin | `admin@example.com` | `Admin123!` |
 | User | `demo@example.com` | `Demo123!` |
+
+## Live demo (simulated data)
+
+**https://velora-demo-iota.vercel.app** — a public, no-backend build of the
+Angular app, deployed on Vercel (project `velora-demo`). It is clearly
+labelled "Demo mode" in the UI: **all data is simulated, there are no real
+bookings or payments, and state resets on page reload.**
+
+How it works: a build-time flag (`src/environments/environment.ts`,
+`demo: false` normally) is swapped for `environment.demo.ts` (`demo: true`)
+by the `demo` configuration in `frontend/angular.json`. In demo mode an HTTP
+interceptor (`frontend/src/app/demo/`) routes the app's API calls to an
+in-browser mock store that mirrors the real API contract — auth with rotating
+refresh tokens, event search/filter/sort/pagination, seat maps, the 5-minute
+seat-hold countdown with confirm/release/expiry (`410 hold_expired`), free
+events confirming immediately, my bookings, and the admin create-event flow.
+Simulated "other visitors" book and release seats in the slot you're viewing,
+feeding the same handler the real Socket.io `seat:updated` event feeds, so
+the seat map updates live. The real build is unchanged: no interceptor is
+registered and it talks to the API on `localhost:3000` as before (the mock
+store is a lazy chunk that is never loaded).
+
+Try it: log in with `demo@example.com` / `Demo123!` (admin:
+`admin@example.com` / `Admin123!`), or any email & password. Book a paid
+seat to see the hold countdown, or the free open-mic event to confirm
+instantly.
+
+Build & redeploy:
+
+```bash
+cd frontend && npm run build:demo   # -> dist/booking-platform-web-demo/browser
+```
+
+The repo-root `vercel.json` builds exactly that (`npm install` +
+`npm run build:demo` in `frontend/`, SPA rewrites to `index.html`), so
+connecting this repo to the Vercel project — or running `vercel --prod` from
+the repo root — redeploys the demo. The current deployment was uploaded as
+source files via the Vercel API and built by Vercel from that config.
 
 ## Payments: Stripe test mode (optional)
 
@@ -159,6 +206,41 @@ are refused by the API on purpose — this integration is test-mode only.
 Checkout is per seat: with several seats selected, you pay for the first,
 then book the rest after returning.
 
+## Seat holds with TTL
+
+Booking a **paid** seat never confirms instantly — it creates a hold:
+
+| Provider | Hold | Confirm via | Deadline (`expires_at`) |
+|---|---|---|---|
+| Simulated (default) | `pending_payment` / `simulated_pending` | `POST /api/reservations/:id/confirm` (owner) → `confirmed` / `simulated_paid` | now + `SEAT_HOLD_TTL_MINUTES` (default **5**, range 1–60; invalid values fail startup) |
+| Stripe (test mode) | `pending_payment` / `requires_payment` | Signed webhook only — the confirm endpoint refuses Stripe holds with `409 stripe_payment_required` | Checkout Session expiry (30 minutes) |
+| Free event | — (confirms immediately, `expires_at: null`) | — | — |
+
+`POST /api/reservations` returns `{ reservation (incl. expires_at), seat,
+payment, holdTtlSeconds }` (`holdTtlSeconds: null` for free events). While
+held, the seat reads as `booked` for everyone else. The Angular app shows a
+live **mm:ss countdown** with **Confirm payment (simulated)** and
+**Release hold** actions on the seat-map page and in My bookings.
+
+An unconfirmed hold **expires**: the reservation is cancelled
+(`payment_status: expired`), the seat is freed and `seat:updated` is
+broadcast. Expiry is enforced **lazily** (seat-map fetch, event detail,
+booking attempt, my bookings, confirm, cancel) **and** by a background
+sweeper every `SEAT_HOLD_SWEEP_SECONDS` (default 30, started only from the
+server entrypoint — tests call the sweep function directly, no leaked
+timers). Confirming after the deadline returns `410 hold_expired`;
+confirming an already-confirmed booking is idempotent (`200`); releasing a
+hold is `DELETE /api/reservations/:id` (same as cancelling). All
+transitions are single `UPDATE ... WHERE status = 'pending_payment'`
+statements, so confirm vs expiry vs cancel vs webhook is exactly-one-winner
+— in particular a Stripe webhook arriving **after** a hold expired does not
+resurrect the cancelled reservation (that payment would need a manual
+refund).
+
+Booking is **per seat**: selecting several seats creates one hold per seat,
+each with its own countdown, confirmed/released separately (with Stripe you
+pay for the first seat, then book the rest after returning).
+
 
 ## Auth, rate limiting & event search
 
@@ -185,9 +267,11 @@ then book the rest after returning.
 ## Tests
 
 ```bash
-cd backend && npm test        # 32 tests: auth + refresh-token rotation/reuse,
+cd backend && npm test        # 45 tests: auth + refresh-token rotation/reuse,
                               # 10-way same-seat race, cancel/rebook,
                               # WebSocket broadcast, simulated payments,
+                              # seat holds (TTL confirm/expire/lazy+sweeper,
+                              # Stripe-hold confirm refusal, late webhook),
                               # Stripe checkout + signed-webhook flow (offline),
                               # rate limiting, events search/pagination
 cd frontend && npx ng build   # production build
@@ -210,9 +294,10 @@ so CI needs no Docker; production runs the identical code on PostgreSQL 16.
 | GET | `/api/events/:id` | – | Event + slots with seat counts |
 | POST | `/api/events/:id/slots` | admin | Create slot + seat map |
 | GET | `/api/slots/:id/seats` | – | Seat map |
-| POST | `/api/reservations` | user | Book a seat (409 if taken) |
-| GET | `/api/reservations/me` | user | My bookings |
-| DELETE | `/api/reservations/:id` | user | Cancel, seat freed + broadcast |
+| POST | `/api/reservations` | user | Book a seat: paid = TTL hold (`pending_payment` + `expires_at` + `holdTtlSeconds`), free = confirmed (409 if taken) |
+| POST | `/api/reservations/:id/confirm` | user | Confirm a simulated hold (410 expired, 409 Stripe hold, idempotent) |
+| GET | `/api/reservations/me` | user | My bookings (incl. hold `expires_at`) |
+| DELETE | `/api/reservations/:id` | user | Cancel booking / release hold, seat freed + broadcast |
 | POST | `/api/payments/intent` | user | Simulated payment intent (simulated provider only) |
 | POST | `/api/payments/stripe/webhook` | Stripe | Signed webhook: confirms/releases `pending_payment` holds |
 
@@ -241,16 +326,17 @@ booked seats update in real time for everyone viewing the slot via Socket.io:
 ## CV bullet points
 
 - Built a real-time event booking platform (Node.js/TypeScript, Angular, PostgreSQL, Socket.io) with live seat maps that update across clients via WebSocket rooms, JWT auth with role-based admin, rotating refresh tokens with reuse detection, rate limiting, searchable/paginated catalogue, and an OpenAPI-documented REST API.
-- Designed concurrency-safe seat reservations using atomic SQL updates inside transactions plus a partial unique index, guaranteeing no double-booking under parallel load — proven by an automated test racing 10 simultaneous bookings on one seat (1 succeeds, 9 rejected).
+- Designed concurrency-safe seat reservations using atomic SQL updates inside transactions plus a partial unique index, guaranteeing no double-booking under parallel load — proven by an automated test racing 10 simultaneous bookings on one seat (1 succeeds, 9 rejected); paid seats are held with a TTL (lazy + background expiry, exactly-one-winner confirm/expire transitions) before confirmation.
 - Shipped with Docker Compose (API + PostgreSQL + Angular/Nginx), GitHub Actions CI (typecheck, tests, production builds), seed data, and a payment layer that is simulated by default with optional Stripe Checkout (test mode) confirmed via signature-verified, idempotent webhooks.
 
 ## Roadmap
 
 - [x] Stripe test-mode checkout + webhook confirmation
-- [ ] Seat holds with TTL for the simulated flow (Stripe holds already expire with the 30-minute Checkout Session)
-- [ ] Flutter seat map with live updates; publish web demo
+- [x] Seat holds with TTL for the simulated flow (Stripe holds expire with the 30-minute Checkout Session)
+- [x] Flutter seat map with live updates
+- [x] Publish web demo — https://velora-demo-iota.vercel.app (simulated in-browser data)
 - [x] Refresh tokens, rate limiting, pagination/search for events
-- [ ] Deploy: API + Postgres on a PaaS, Angular on static hosting
+- [ ] Deploy: API + Postgres on a PaaS (the web demo above runs without a backend)
 
 ## Project layout
 

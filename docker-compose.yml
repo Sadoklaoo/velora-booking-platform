@@ -37,6 +37,9 @@ services:
       AUTH_RATE_LIMIT_MAX: ${AUTH_RATE_LIMIT_MAX:-20}
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
       TRUST_PROXY: ${TRUST_PROXY:-}
+      # Seat holds (simulated TTL 1-60 min; sweeper interval in seconds)
+      SEAT_HOLD_TTL_MINUTES: ${SEAT_HOLD_TTL_MINUTES:-5}
+      SEAT_HOLD_SWEEP_SECONDS: ${SEAT_HOLD_SWEEP_SECONDS:-30}
     depends_on:
       db:
         condition: service_healthy

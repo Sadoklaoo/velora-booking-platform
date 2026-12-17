@@ -67,6 +67,10 @@ CREATE TABLE IF NOT EXISTS reservations (
   currency TEXT,
   stripe_checkout_session_id TEXT,
   stripe_payment_intent_id TEXT,
+  -- Seat-hold deadline for pending_payment reservations (simulated TTL or
+  -- Stripe Checkout Session expiry). NULL once confirmed / for free events
+  -- and for pre-hold legacy rows.
+  expires_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- Idempotent migrations for databases created before Stripe checkout existed
@@ -75,6 +79,10 @@ ALTER TABLE reservations ADD COLUMN IF NOT EXISTS amount_cents INTEGER;
 ALTER TABLE reservations ADD COLUMN IF NOT EXISTS currency TEXT;
 ALTER TABLE reservations ADD COLUMN IF NOT EXISTS stripe_checkout_session_id TEXT;
 ALTER TABLE reservations ADD COLUMN IF NOT EXISTS stripe_payment_intent_id TEXT;
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+-- Sweeper/lazy-expiry lookups only ever scan live holds by deadline.
+CREATE INDEX IF NOT EXISTS reservations_pending_expiry_idx
+  ON reservations (expires_at) WHERE status = 'pending_payment';
 -- Rotating refresh tokens: only the SHA-256 hash is stored. family_id groups
 -- every rotation of one login session so reuse can revoke the whole family.
 CREATE TABLE IF NOT EXISTS refresh_tokens (

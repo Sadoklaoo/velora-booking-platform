@@ -15,16 +15,36 @@
             "outputPath": "dist/booking-platform-web",
             "index": "src/index.html",
             "browser": "src/main.ts",
-            "polyfills": ["zone.js"],
+            "polyfills": [
+              "zone.js"
+            ],
             "tsConfig": "tsconfig.app.json",
-            "styles": ["src/styles.css"]
+            "styles": [
+              "src/styles.css"
+            ]
           },
-          "configurations": { "production": { "optimization": true } },
+          "configurations": {
+            "production": {
+              "optimization": true
+            },
+            "demo": {
+              "optimization": true,
+              "outputPath": "dist/booking-platform-web-demo",
+              "fileReplacements": [
+                {
+                  "replace": "src/environments/environment.ts",
+                  "with": "src/environments/environment.demo.ts"
+                }
+              ]
+            }
+          },
           "defaultConfiguration": "production"
         },
         "serve": {
           "builder": "@angular-devkit/build-angular:dev-server",
-          "options": { "buildTarget": "booking-platform-web:build" }
+          "options": {
+            "buildTarget": "booking-platform-web:build"
+          }
         }
       }
     }

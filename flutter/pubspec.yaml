@@ -1,12 +1,18 @@
 name: booking_platform_app
-description: Flutter client for the Real-time Booking Platform API (skeleton).
+description: Velora — Flutter client for the Real-time Booking Platform API (events, live seat map, holds/checkout, my bookings).
 publish_to: "none"
 version: 1.0.0
 environment:
-  sdk: ">=3.3.0 <4.0.0"
+  # Dart 3.11 / Flutter 3.41 (records, PopScope, Color.withValues).
+  sdk: ">=3.5.0 <4.0.0"
+  flutter: ">=3.24.0"
 dependencies:
   flutter:
     sdk: flutter
   http: ^1.2.0
+  # v3 client speaks to Socket.IO server v4.7+ (backend uses ^4.7.5).
+  socket_io_client: ^3.1.2
+  shared_preferences: ^2.3.2
+  url_launcher: ^6.3.1
 flutter:
   uses-material-design: true

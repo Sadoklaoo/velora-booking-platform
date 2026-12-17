@@ -13,6 +13,18 @@ export const errMsg = (e: any): string => {
 export const formatPrice = (cents: number): string =>
   cents ? `€${(cents / 100).toFixed(2)}` : 'Free';
 
+/** Whole seconds until an ISO deadline (negative once passed). */
+export const secondsUntil = (iso: string, nowMs: number): number =>
+  Math.ceil((new Date(iso).getTime() - nowMs) / 1000);
+
+/** Seat-hold countdown as mm:ss (e.g. "04:37"); "00:00" once expired. */
+export const formatCountdown = (iso: string, nowMs: number): string => {
+  const total = Math.max(0, secondsUntil(iso, nowMs));
+  const mm = String(Math.floor(total / 60)).padStart(2, '0');
+  const ss = String(total % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+};
+
 export const dayOfMonth = (iso: string): string =>
   String(new Date(iso).getDate()).padStart(2, '0');
 

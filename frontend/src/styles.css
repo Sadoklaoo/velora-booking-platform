@@ -531,7 +531,7 @@ main { flex: 1; width: 100%; }
 .badge-pending { background: rgba(201, 164, 92, 0.16); color: var(--accent-bright); border: 1px solid rgba(201, 164, 92, 0.55); }
 .badge-payment { background: var(--accent-soft); color: var(--accent-bright); border: 1px solid rgba(201, 164, 92, 0.4); }
 .ticket-badges { display: flex; gap: 0.5rem; flex-wrap: wrap; }
-.ticket-actions { margin-top: 1.2rem; }
+.ticket-actions { margin-top: 1.2rem; display: flex; gap: 0.6rem; flex-wrap: wrap; }
 
 /* ---------- Admin ---------- */
 .admin-layout { padding-bottom: 4.5rem; }
@@ -647,3 +647,54 @@ main { flex: 1; width: 100%; }
   flex-wrap: wrap; margin: -2.6rem 0 4.5rem;
 }
 .pagination-info { color: var(--muted); font-size: 0.92rem; }
+
+/* ---------- Seat holds (TTL countdown) ---------- */
+.hold-panel {
+  margin: 0 0 1.4rem; padding: 1.1rem 1.2rem;
+  background: var(--accent-soft); border: 1px solid rgba(201, 164, 92, 0.45);
+  border-radius: var(--radius);
+}
+.hold-title {
+  display: flex; align-items: center; gap: 0.5rem; margin: 0 0 0.9rem;
+  font-size: 0.78rem; font-weight: 700; letter-spacing: 0.14em;
+  text-transform: uppercase; color: var(--accent-bright);
+}
+.hold-row {
+  display: flex; justify-content: space-between; align-items: baseline;
+  gap: 1rem; margin-top: 0.9rem;
+}
+.hold-row:first-of-type { margin-top: 0; }
+.hold-seat { font-weight: 650; color: var(--text); }
+.hold-countdown {
+  font-family: var(--font-display); font-size: 1.5rem; font-weight: 560;
+  color: var(--accent-bright); font-variant-numeric: tabular-nums; line-height: 1;
+}
+.hold-countdown.urgent { color: var(--danger); }
+.hold-actions { display: flex; gap: 0.6rem; flex-wrap: wrap; margin-top: 0.7rem; }
+.hold-note { color: var(--muted); font-size: 0.82rem; line-height: 1.55; margin: 0.9rem 0 0; }
+.hold-line { align-items: center; justify-content: space-between; gap: 1rem; }
+.hold-line .hold-countdown { font-size: 1.25rem; flex: none; }
+
+/* ---------- Demo mode banner (demo build only) ---------- */
+.demo-banner {
+  display: flex; flex-wrap: wrap; gap: 0.4rem 1.2rem;
+  align-items: center; justify-content: center; text-align: center;
+  padding: 0.65rem 1.2rem;
+  background: var(--accent-soft);
+  border-bottom: 1px solid rgba(201, 164, 92, 0.45);
+  color: var(--text-2); font-size: 0.88rem; line-height: 1.5;
+}
+.demo-banner strong { color: var(--accent-bright); }
+.demo-banner code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.82rem; color: var(--text);
+  background: rgba(245, 241, 232, 0.08);
+  padding: 0.05rem 0.35rem; border-radius: 5px;
+}
+.demo-banner a { color: var(--accent-bright); font-weight: 650; white-space: nowrap; }
+.demo-banner a:hover { text-decoration: underline; }
+.demo-box .demo-note {
+  margin: 0.8rem 0 0; font-size: 0.85rem; line-height: 1.55;
+  letter-spacing: normal; text-transform: none; font-weight: 400;
+  color: var(--text-2);
+}
