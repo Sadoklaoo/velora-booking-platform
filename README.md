@@ -7,12 +7,16 @@ same moment, exactly one booking succeeds and the other gets a clean `409`.
 Built as a portfolio project: Node.js/TypeScript API, Angular web app
 (dark premium UI — Fraunces + Inter, champagne-gold accent, live seat map
 with multi-seat selection and order summary), Flutter mobile client
-skeleton, PostgreSQL, Socket.io, Docker, CI.
+(events, live seat map, hold countdown, ticket-stub bookings),
+PostgreSQL, Socket.io, Docker, CI.
 
-**▶ Live: https://velora-demo-iota.vercel.app** — the Angular app talking
-to the real API on Render (https://velora-api-soqr.onrender.com) backed by
-Neon Postgres, Socket.io seat updates included. Payments are simulated.
-Log in with `demo@example.com` / `Demo123!`. Note: the free API sleeps
+> 🌐 **Live website: https://velora-demo-iota.vercel.app** · 📖 **API docs:
+> https://velora-api-soqr.onrender.com/api/docs** · 🔑 Demo login:
+> `demo@example.com` / `Demo123!`
+
+The live site is the Angular app talking to the real API on Render
+(https://velora-api-soqr.onrender.com) backed by Neon Postgres, Socket.io
+seat updates included. Payments are simulated. Note: the free API sleeps
 after 15 idle minutes, so the first load can take ~1 minute to wake
 (the UI shows a "Waking up the server…" banner).
 
@@ -22,7 +26,7 @@ after 15 idle minutes, so the first load can take ~1 minute to wake
 flowchart LR
     subgraph Clients
         WEB[Angular 19 web app<br/>standalone components + signals]
-        FLU[Flutter app<br/>browse + login skeleton]
+        FLU[Flutter app<br/>events · live seat map · holds]
     end
     subgraph Server
         API[Node.js + TypeScript<br/>Express REST API]
@@ -75,7 +79,7 @@ slot's seat map, so other screens grey the seat out instantly.
 | Real-time | Socket.io (rooms per time slot) |
 | Database | PostgreSQL 16, hand-written SQL, transactions |
 | Web | Angular 19, standalone components, signals, HttpClient |
-| Mobile | Flutter (skeleton: events + login) |
+| Mobile | Flutter (events, live seat map, hold countdown, bookings) |
 | Payments | Simulated by default; Stripe Checkout (test mode) + signed webhooks |
 | Docs | OpenAPI 3 + Swagger UI at `/api/docs` |
 | Tests | Vitest + Supertest against in-memory PostgreSQL (pg-mem) |
@@ -326,7 +330,50 @@ so CI needs no Docker; production runs the identical code on PostgreSQL 16.
 WebSocket: emit `join-slot` with a slot id, listen for `seat:updated`.
 Full spec: `GET /api/openapi.json` / Swagger UI at `/api/docs`.
 
-## Screenshots
+## Mobile app (Flutter)
+
+The Flutter client shares the same API and Socket.io seat updates as the
+web app — browse events, pick a performance, watch seats change live,
+hold a seat with a countdown, and keep ticket-stub bookings.
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/mobile/events.png" alt="Velora mobile — events discovery" width="240"><br>
+      <b>Events discovery</b><br>
+      Featured hero, search and city filters, date badges and price pills.
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/mobile/event-detail.png" alt="Velora mobile — event detail and performance times" width="240"><br>
+      <b>Event detail &amp; times</b><br>
+      Artwork header, venue details and performance slots with live availability.
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/mobile/seat-map.png" alt="Velora mobile — live seat map" width="240"><br>
+      <b>Live seat map</b><br>
+      Glowing stage, seat states and a Live badge — seats update in real time via Socket.io.
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/mobile/hold-countdown.png" alt="Velora mobile — seat hold countdown" width="240"><br>
+      <b>Seat hold countdown</b><br>
+      Booking holds the seat for 5 minutes; confirm before the ring runs out or it goes back on sale.
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/mobile/my-bookings.png" alt="Velora mobile — my bookings ticket stubs" width="240"><br>
+      <b>My bookings</b><br>
+      Ticket-stub cards with status badges, pending-hold timers and cancel/release actions.
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/mobile/login.png" alt="Velora mobile — log in" width="240"><br>
+      <b>Log in</b><br>
+      Branded auth card with one-tap demo account and rotating refresh tokens behind it.
+    </td>
+  </tr>
+</table>
+
+## Web app screenshots
 
 **Events list** — hero, live availability bars, venue/date/price cards:
 
@@ -358,14 +405,14 @@ booked seats update in real time for everyone viewing the slot via Socket.io:
 - [x] Flutter seat map with live updates
 - [x] Publish web demo — https://velora-demo-iota.vercel.app (now live against the real Render API + Neon Postgres)
 - [x] Refresh tokens, rate limiting, pagination/search for events
-- [ ] Deploy: API + Postgres on a PaaS (the web demo above runs without a backend)
+- [x] Deploy: API on Render + Postgres on Neon (free tier), frontend on Vercel
 
 ## Project layout
 
 ```
 backend/    Express + TypeScript API, tests, seed, demo server
 frontend/   Angular 19 app (standalone components, signals)
-flutter/    Flutter client skeleton (events + login)
+flutter/    Flutter client (events, seat map, holds, bookings)
 docs/       README screenshots of the running app
 docker-compose.yml · .github/workflows/ci.yml · .env.example
 ```
